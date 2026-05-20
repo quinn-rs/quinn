@@ -369,12 +369,17 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+    pub fn received_stop_sending(
+        &mut self,
+        id: StreamId,
+        error_code: VarInt,
+    ) -> Result<(), TransportError> {
+        self.validate_remote_stream_limit(id)?;
         self.insert_remote(id);
 
         let max_send_data = self.max_send_data(id);
         let Some(stream_opt) = self.send.get_mut(&id) else {
-            return;
+            return Ok(());
         };
         let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
@@ -382,6 +387,7 @@ impl StreamsState {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
         }
+        Ok(())
     }
 
     pub(crate) fn reset_acked(&mut self, id: StreamId) {
@@ -909,6 +915,17 @@ impl StreamsState {
         id.index() >= self.next[id.dir() as usize]
     }
 
+    /// Check that a peer-initiated stream `id` referenced by a `STOP_SENDING`
+    /// frame is within the concurrency limit we advertised. The peer must not
+    /// reference a stream it was never allowed to open. Locally initiated
+    /// streams are bounded separately, via `is_local_unopened`.
+    fn validate_remote_stream_limit(&self, id: StreamId) -> Result<(), TransportError> {
+        if id.initiator() != self.side && id.index() >= self.max_remote[id.dir() as usize] {
+            return Err(TransportError::STREAM_LIMIT_ERROR(""));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_max_concurrent(&mut self, dir: Dir, count: VarInt) {
         self.flow_control_adjusted = true;
         self.max_concurrent_remote_count[dir as usize] = count.into();
@@ -967,8 +984,8 @@ impl StreamsState {
         let dir_idx = id.dir() as usize;
 
         if id.initiator() == self.side
-            // STREAM/RESET_STREAM/MAX_STREAM_DATA enforce this in `validate_receive_id`, but
-            // STOP_SENDING does not
+            // STREAM/RESET_STREAM/MAX_STREAM_DATA enforce this in `validate_receive_id`, and
+            // STOP_SENDING in `validate_remote_stream_limit`
             || id.index() >= self.max_remote[dir_idx]
             || id.index() < self.next_remote[dir_idx]
         {
@@ -1591,7 +1608,7 @@ mod tests {
         };
 
         let error_code = 0u32.into();
-        stream.state.received_stop_sending(id, error_code);
+        stream.state.received_stop_sending(id, error_code).unwrap();
         assert!(
             stream
                 .state
@@ -1606,8 +1623,25 @@ mod tests {
         assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
 
         // A duplicate frame is a no-op
-        stream.state.received_stop_sending(id, error_code);
+        stream.state.received_stop_sending(id, error_code).unwrap();
         assert!(stream.state.events.is_empty());
+    }
+
+    #[test]
+    fn stop_sending_beyond_stream_limit() {
+        // `make` advertises a limit of 128 streams per direction, so the peer
+        // (the server) may only reference bidi streams 0..128.
+        let mut client = make(Side::Client);
+        client
+            .received_stop_sending(StreamId::new(Side::Server, Dir::Bi, 127), 0u32.into())
+            .unwrap();
+        assert_eq!(
+            client
+                .received_stop_sending(StreamId::new(Side::Server, Dir::Bi, 128), 0u32.into())
+                .unwrap_err()
+                .code,
+            TransportErrorCode::STREAM_LIMIT_ERROR
+        );
     }
 
     #[test]
