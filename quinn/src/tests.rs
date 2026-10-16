@@ -393,6 +393,10 @@ impl ProtoServerConfig for BlockingServerConfig {
         self.blocker.block();
         self.inner.clone().start_session(version, params)
     }
+
+    fn supports_version(&self, version: u32) -> bool {
+        self.inner.supports_version(version)
+    }
 }
 
 /// Wraps a socket so that a test can make its next receive fail, which ends the endpoint driver
