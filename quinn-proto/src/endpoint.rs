@@ -532,7 +532,7 @@ impl Endpoint {
             received_at: event.now,
             addresses,
             ecn: event.ecn,
-            packet: Some(event.first_decode),
+            packet: FirstPacket::Protected(event.first_decode),
             rest: event.remaining,
             server_config,
             version,
@@ -613,9 +613,17 @@ impl Endpoint {
 
         if self.cids_exhausted() {
             debug!("refusing connection");
+            // A packet already found invalid gets no close
+            let response = match incoming.packet {
+                FirstPacket::Invalid => {
+                    self.ignore(incoming);
+                    None
+                }
+                _ => Some(self.refuse(incoming, buf)),
+            };
             return Err(Box::new(AcceptError {
                 cause: ConnectionError::CidsExhausted,
-                response: Some(self.refuse(incoming, buf)),
+                response,
             }));
         }
 
@@ -820,15 +828,22 @@ impl Endpoint {
         self.remove_incoming_state(&incoming);
         incoming.improper_drop_warner.dismiss();
 
-        let crypto = incoming
-            .server_config
-            .crypto
-            .initial_keys(incoming.version, incoming.dst_cid)
-            .expect("version was accepted when the first packet arrived");
+        let derived;
+        let crypto = match &incoming.packet {
+            FirstPacket::Decrypted(first) => &first.crypto,
+            _ => {
+                derived = incoming
+                    .server_config
+                    .crypto
+                    .initial_keys(incoming.version, incoming.dst_cid)
+                    .expect("version was accepted when the first packet arrived");
+                &derived
+            }
+        };
         self.initial_close(
             incoming.version,
             incoming.addresses,
-            &crypto,
+            crypto,
             incoming.src_cid,
             TransportError::CONNECTION_REFUSED(""),
             buf,
@@ -1296,8 +1311,7 @@ pub struct Incoming {
     received_at: Instant,
     addresses: FourTuple,
     ecn: Option<EcnCodepoint>,
-    /// First packet as received, until `take_decrypted()`
-    packet: Option<PartialDecode>,
+    packet: FirstPacket,
     rest: Option<BytesMut>,
     /// Configuration in effect when the first packet arrived
     server_config: Arc<ServerConfig>,
@@ -1346,9 +1360,29 @@ impl Incoming {
         self.token.orig_dst_cid
     }
 
+    /// Remove packet protection from the first packet, ahead of accepting the attempt
+    ///
+    /// Optional, as accepting does it otherwise. Deriving the Initial keys makes this costly, and it
+    /// needs no access to the [`Endpoint`], so it can be done outside a lock guarding it.
+    ///
+    /// Returns whether the packet is a valid Initial. If it isn't, accepting the attempt fails.
+    pub fn decrypt(&mut self) -> bool {
+        if let FirstPacket::Protected(_) = self.packet {
+            self.packet = match self.take_decrypted() {
+                Some(first) => FirstPacket::Decrypted(Box::new(first)),
+                None => FirstPacket::Invalid,
+            };
+        }
+        matches!(self.packet, FirstPacket::Decrypted(_))
+    }
+
     /// Take the decrypted first packet, if it is a valid Initial
     fn take_decrypted(&mut self) -> Option<DecryptedInitial> {
-        let partial = self.packet.take()?;
+        let partial = match mem::replace(&mut self.packet, FirstPacket::Invalid) {
+            FirstPacket::Protected(partial) => partial,
+            FirstPacket::Decrypted(first) => return Some(*first),
+            FirstPacket::Invalid => return None,
+        };
         let crypto = self
             .server_config
             .crypto
@@ -1389,6 +1423,16 @@ impl fmt::Debug for Incoming {
             // improper drop warner contains no information
             .finish_non_exhaustive()
     }
+}
+
+/// First packet of an [`Incoming`], from which packet protection is removed only once needed
+enum FirstPacket {
+    /// As received
+    Protected(PartialDecode),
+    /// With header protection removed and the payload decrypted
+    Decrypted(Box<DecryptedInitial>),
+    /// Not a valid Initial packet, or taken by `Incoming::take_decrypted()`
+    Invalid,
 }
 
 struct DecryptedInitial {
