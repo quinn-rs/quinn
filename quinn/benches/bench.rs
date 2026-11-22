@@ -12,6 +12,8 @@ use tracing::instrument::Instrument as _;
 
 use quinn::{Endpoint, TokioRuntime};
 
+mod initial;
+
 benchmark_group!(
     benches,
     large_data_1_stream,
@@ -19,7 +21,7 @@ benchmark_group!(
     small_data_1_stream,
     small_data_100_streams
 );
-benchmark_main!(benches);
+benchmark_main!(benches, initial::benches);
 
 fn large_data_1_stream(bench: &mut Bencher) {
     send_data(bench, LARGE_DATA, 1);
