@@ -95,6 +95,13 @@ impl<'a> Streams<'a> {
             - (self.state.max_remote[dir as usize]
                 - self.state.allocated_remote_count[dir as usize])
     }
+
+    /// The number of bytes of outgoing stream data retained in send buffers.
+    ///
+    /// Includes acknowledged data whose buffer has not been released yet.
+    pub fn send_buffered(&self) -> u64 {
+        self.state.buffered_data
+    }
 }
 
 /// Access to streams
