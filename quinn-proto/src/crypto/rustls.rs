@@ -44,18 +44,20 @@ impl From<Side> for QuicSide {
 }
 
 /// A rustls TLS session
-pub struct TlsSession {
+pub struct TlsSession(Session<HandshakeInput>);
+
+struct Session<I> {
     version: Version,
     got_handshake_data: bool,
     next_secrets: Option<Secrets>,
     exporter: Option<KeyingMaterialExporter>,
     inner: QuicConnection,
-    input: HandshakeInput,
+    input: I,
     pending_events: VecDeque<QuicEvent>,
     suite: Suite,
 }
 
-impl TlsSession {
+impl<I> Session<I> {
     fn negotiated_handshake_parameters(
         outputs: &ConnectionOutputs,
     ) -> Option<(ProtocolVersion, CipherSuite, NamedGroup)> {
@@ -68,6 +70,62 @@ impl TlsSession {
 }
 
 impl crypto::Session for TlsSession {
+    fn initial_keys(&self, dst_cid: ConnectionId, side: Side) -> Keys {
+        self.0.initial_keys(dst_cid, side)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        self.0.handshake_data()
+    }
+
+    /// For the rustls `TlsSession`, the `Any` type is `rustls::crypto::VerifiedIdentity<'static>`.
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        self.0.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn crypto::PacketKey>)> {
+        self.0.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.0.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.0.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+        self.0.read_handshake(space, buf)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        self.0.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        self.0.write_handshake(buf)
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
+        self.0.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.0.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        self.0.export_keying_material(output, label, context)
+    }
+}
+
+impl<I: InputBuffer> crypto::Session for Session<I> {
     fn initial_keys(&self, dst_cid: ConnectionId, side: Side) -> Keys {
         initial_keys(self.version, dst_cid, side, &self.suite)
     }
@@ -90,7 +148,6 @@ impl crypto::Session for TlsSession {
         }))
     }
 
-    /// For the rustls `TlsSession`, the `Any` type is `rustls::crypto::VerifiedIdentity<'static>`.
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
         self.inner
             .outputs()?
@@ -350,7 +407,7 @@ impl crypto::ClientConfig for QuicClientConfig {
             .connect(server_name)
             .start_quic_handshake(version, to_vec(params), &mut pending_events)
             .unwrap();
-        Ok(Box::new(TlsSession {
+        Ok(Box::new(TlsSession(Session {
             version,
             got_handshake_data: false,
             next_secrets: None,
@@ -359,7 +416,7 @@ impl crypto::ClientConfig for QuicClientConfig {
             input: HandshakeInput::default(),
             pending_events: pending_events.into(),
             suite: self.initial,
-        }))
+        })))
     }
 }
 
@@ -429,6 +486,47 @@ impl QuicServerConfig {
     }
 }
 
+impl QuicServerConfig {
+    /// Use `factory` to create an empty input buffer for each new server TLS session.
+    ///
+    /// Pass the returned config to [`ServerConfig::new`][crate::ServerConfig::new] or
+    /// `ServerConfig::with_crypto` when using the default token key.
+    /// Other server configs continue to use Quinn's built-in buffer.
+    pub fn with_tls_input_buffer<B: QuicInputBuffer>(
+        self,
+        factory: impl Fn() -> B + Send + Sync + 'static,
+    ) -> impl crypto::ServerConfig {
+        CustomServerConfig {
+            config: self,
+            factory,
+        }
+    }
+
+    fn start_session_with_input<I>(
+        &self,
+        version: u32,
+        params: &TransportParameters,
+        input: I,
+    ) -> Session<I> {
+        // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
+        let version = interpret_version(version).unwrap();
+        Session {
+            version,
+            got_handshake_data: false,
+            next_secrets: None,
+            exporter: None,
+            inner: QuicConnection::Server {
+                state: Some(ServerHandshake::NeedsInput(ServerHandshake::start(version))),
+                config: self.inner.clone(),
+                params: to_vec(params),
+            },
+            input,
+            pending_events: VecDeque::new(),
+            suite: self.initial,
+        }
+    }
+}
+
 impl TryFrom<rustls::ServerConfig> for QuicServerConfig {
     type Error = Error;
 
@@ -454,22 +552,11 @@ impl crypto::ServerConfig for QuicServerConfig {
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn crypto::Session> {
-        // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
-        let version = interpret_version(version).unwrap();
-        Box::new(TlsSession {
+        Box::new(TlsSession(self.start_session_with_input(
             version,
-            got_handshake_data: false,
-            next_secrets: None,
-            exporter: None,
-            inner: QuicConnection::Server {
-                state: Some(ServerHandshake::NeedsInput(ServerHandshake::start(version))),
-                config: self.inner.clone(),
-                params: to_vec(params),
-            },
-            input: HandshakeInput::default(),
-            pending_events: VecDeque::new(),
-            suite: self.initial,
-        })
+            params,
+            HandshakeInput::default(),
+        )))
     }
 
     fn initial_keys(
@@ -495,6 +582,44 @@ impl crypto::ServerConfig for QuicServerConfig {
         let mut result = [0; 16];
         result.copy_from_slice(tag.as_ref());
         result
+    }
+}
+
+/// A rustls input buffer that accepts ordered QUIC CRYPTO data.
+pub trait QuicInputBuffer: TlsInputBuffer + Send + Sync + 'static {
+    /// Append all of `bytes` after any unread data, preserving that data in order.
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+struct CustomServerConfig<F> {
+    config: QuicServerConfig,
+    factory: F,
+}
+
+impl<B: QuicInputBuffer, F: Fn() -> B + Send + Sync> crypto::ServerConfig
+    for CustomServerConfig<F>
+{
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        Box::new(
+            self.config
+                .start_session_with_input(version, params, (self.factory)()),
+        )
+    }
+
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: ConnectionId,
+    ) -> Result<Keys, UnsupportedVersion> {
+        self.config.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.config.retry_tag(version, orig_dst_cid, packet)
     }
 }
 
@@ -726,13 +851,33 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
     }
 }
 
+trait InputBuffer: TlsInputBuffer + Send + Sync + 'static {
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+
+    fn len(&mut self) -> usize;
+
+    fn is_empty(&mut self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<B: QuicInputBuffer> InputBuffer for B {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        QuicInputBuffer::extend_from_slice(self, bytes);
+    }
+
+    fn len(&mut self) -> usize {
+        self.slice_mut().len()
+    }
+}
+
 #[derive(Default)]
 struct HandshakeInput {
     bytes: Vec<u8>,
     offset: usize,
 }
 
-impl HandshakeInput {
+impl InputBuffer for HandshakeInput {
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         if self.offset != 0 {
             self.bytes.drain(..self.offset);
@@ -741,12 +886,8 @@ impl HandshakeInput {
         self.bytes.extend_from_slice(bytes);
     }
 
-    fn len(&self) -> usize {
+    fn len(&mut self) -> usize {
         self.bytes.len() - self.offset
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
