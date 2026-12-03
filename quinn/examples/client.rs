@@ -92,7 +92,7 @@ async fn run(options: Opt) -> Result<()> {
             }
         }
     }
-    let mut client_crypto = rustls::ClientConfig::builder(Arc::new(default_provider()))
+    let mut client_crypto = rustls::ClientConfig::builder(common::crypto_provider())
         .with_root_certificates(roots)
         .with_no_client_auth()?;
 
@@ -166,14 +166,4 @@ fn strip_ipv6_brackets(host: &str) -> &str {
 
 fn duration_secs(x: &Duration) -> f32 {
     x.as_secs() as f32 + x.subsec_nanos() as f32 * 1e-9
-}
-
-#[cfg(all(not(feature = "rustls-ring"), feature = "rustls-aws-lc-rs"))]
-fn default_provider() -> rustls::crypto::CryptoProvider {
-    rustls_aws_lc_rs::DEFAULT_PROVIDER
-}
-
-#[cfg(feature = "rustls-ring")]
-fn default_provider() -> rustls::crypto::CryptoProvider {
-    rustls_ring::DEFAULT_PROVIDER
 }

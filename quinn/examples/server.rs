@@ -122,7 +122,7 @@ async fn run(options: Opt) -> Result<()> {
         (vec![cert], key)
     };
 
-    let mut server_crypto = rustls::ServerConfig::builder(Arc::new(default_provider()))
+    let mut server_crypto = rustls::ServerConfig::builder(common::crypto_provider())
         .with_no_client_auth()
         .with_single_cert(Arc::new(Identity::from_cert_chain(certs)?), key)?;
     server_crypto.alpn_protocols = common::ALPN_QUIC_HTTP.iter().map(|&x| x.into()).collect();
@@ -274,14 +274,4 @@ fn process_get(root: &Path, x: &[u8]) -> Result<Vec<u8>> {
     }
     let data = fs::read(&real_path).context("failed reading file")?;
     Ok(data)
-}
-
-#[cfg(all(not(feature = "rustls-ring"), feature = "rustls-aws-lc-rs"))]
-fn default_provider() -> rustls::crypto::CryptoProvider {
-    rustls_aws_lc_rs::DEFAULT_PROVIDER
-}
-
-#[cfg(feature = "rustls-ring")]
-fn default_provider() -> rustls::crypto::CryptoProvider {
-    rustls_ring::DEFAULT_PROVIDER
 }
