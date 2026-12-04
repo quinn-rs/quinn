@@ -4189,9 +4189,12 @@ fn setup_ack_frequency_test(max_ack_delay: Duration) -> (Pair, ConnectionHandle,
     ack_freq_config
         .ack_eliciting_threshold(10u32.into())
         .max_ack_delay(Some(max_ack_delay));
+    let mut cubic = congestion::CubicConfig::default();
+    cubic.initial_window(100 * 1200);
     Arc::get_mut(&mut client_config.transport)
         .unwrap()
         .ack_frequency_config(Some(ack_freq_config))
+        .congestion_controller_factory(Arc::new(cubic))
         .mtu_discovery_config(None) // To keep traffic cleaner
         .initial_rtt(Duration::from_millis(10)); // To avoid delays from pacing
 
@@ -4505,6 +4508,88 @@ fn ack_frequency_update_max_delay() {
             .ack_frequency
             >= 2
     );
+}
+
+/// Verify that a requested ack-eliciting threshold above the congestion window does not hold the
+/// first flights of a transfer until the peer's `max_ack_delay` expires
+#[test]
+fn ack_frequency_threshold_follows_congestion_window() {
+    let _guard = subscribe();
+    let without_ack_frequency = measure_transfer_time(None);
+    let mut ack_freq_config = AckFrequencyConfig::default();
+    ack_freq_config.ack_eliciting_threshold(31u32.into());
+    let with_ack_frequency = measure_transfer_time(Some(ack_freq_config));
+    assert!(
+        with_ack_frequency <= without_ack_frequency + Duration::from_millis(20),
+        "{with_ack_frequency:?} with a requested threshold of 31, {without_ack_frequency:?} without"
+    );
+}
+
+/// Verify that a lost ACK_FREQUENCY frame is sent again, also when the values it requests match
+/// the ones the peer uses before any frame arrives
+#[test]
+fn ack_frequency_lost_frame_is_sent_again() {
+    let _guard = subscribe();
+    let mut client_config = client_config_with_deterministic_pns();
+    let mut ack_freq_config = AckFrequencyConfig::default();
+    ack_freq_config.reordering_threshold(5u32.into());
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(ack_freq_config))
+        .mtu_discovery_config(None);
+    let mut pair = Pair::default_with_deterministic_pns();
+    pair.latency = Duration::from_millis(50);
+    let client_ch = pair.begin_connect(client_config);
+    while pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .frame_tx
+        .ack_frequency
+        == 0
+    {
+        assert!(pair.step());
+    }
+    pair.server.inbound.clear(); // Lose the packet carrying the frame
+    pair.drive();
+
+    let server_ch = pair.server.assert_accept();
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_rx
+            .ack_frequency
+            > 0
+    );
+}
+
+/// Returns the time a fresh connection takes to deliver 100 KB on a stream at a 20 ms RTT
+fn measure_transfer_time(ack_freq_config: Option<AckFrequencyConfig>) -> Duration {
+    const LEN: usize = 100_000;
+    let mut client_config = client_config();
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(ack_freq_config)
+        .mtu_discovery_config(None);
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    pair.drive();
+
+    let start = pair.time;
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![7; LEN];
+    assert_eq!(pair.client_send(client_ch, s).write(&data).unwrap(), LEN);
+    pair.client_send(client_ch, s).finish().unwrap();
+    let mut received = 0;
+    let mut accepted = false;
+    while received < LEN {
+        assert!(pair.step(), "the transfer stopped at {received} bytes");
+        accepted = accepted || pair.server_streams(server_ch).accept(Dir::Uni).is_some();
+        if accepted {
+            received += stream_chunks(pair.server_recv(server_ch, s)).len();
+        }
+    }
+    pair.time - start
 }
 
 fn stream_chunks(mut recv: RecvStream<'_>) -> Vec<u8> {
