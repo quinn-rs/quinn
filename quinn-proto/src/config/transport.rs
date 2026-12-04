@@ -515,6 +515,12 @@ impl AckFrequencyConfig {
     /// ack-eliciting packets have been received. A value of 0 results in a receiver immediately
     /// acknowledging every ack-eliciting packet.
     ///
+    /// This value is an upper bound. The threshold requested of the peer is lowered so that the
+    /// peer acknowledges about twice per congestion window, and an updated ACK_FREQUENCY
+    /// frame is sent as the window changes. A window too small for the configured threshold, such
+    /// as the first flight of a connection, is then acknowledged without waiting for the peer's
+    /// `max_ack_delay`.
+    ///
     /// Defaults to 1, which sends ACK frames for every other ack-eliciting packet.
     pub fn ack_eliciting_threshold(&mut self, value: VarInt) -> &mut Self {
         self.ack_eliciting_threshold = value;
