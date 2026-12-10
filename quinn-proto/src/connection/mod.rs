@@ -656,6 +656,7 @@ impl Connection {
                         bytes_to_send,
                         self.path.current_mtu(),
                         self.path.congestion.window(),
+                        self.path.in_slow_start(),
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);

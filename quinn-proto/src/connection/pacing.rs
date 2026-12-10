@@ -9,7 +9,7 @@ use tracing::warn;
 /// The pacer's capacity is derived on a fraction of the congestion window
 /// which can be sent in regular intervals
 /// Once the bucket is empty, further transmission is blocked.
-/// The bucket refills at a rate slightly faster
+/// The bucket refills at a rate faster
 /// than one congestion window per RTT, as recommended in
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
 pub(super) struct Pacer {
@@ -30,7 +30,7 @@ impl Pacer {
         max_bytes_per_second: Option<u64>,
         now: Instant,
     ) -> Self {
-        let window = rate_limited_window(smoothed_rtt, window, max_bytes_per_second);
+        let window = rate_limited_window(smoothed_rtt, window, max_bytes_per_second, GAIN);
         let capacity = optimal_capacity(smoothed_rtt, window, mtu);
         Self {
             capacity,
@@ -56,15 +56,13 @@ impl Pacer {
     ///
     /// If we can send a packet right away, this returns `None`. Otherwise, returns `Some(d)`,
     /// where `d` is the time before this function should be called again.
-    ///
-    /// The 5/4 ratio used here comes from the suggestion that N = 1.25 in the draft IETF RFC for
-    /// QUIC.
     pub(super) fn delay(
         &mut self,
         smoothed_rtt: Duration,
         bytes_to_send: u64,
         mtu: u16,
         window: u64,
+        in_slow_start: bool,
         now: Instant,
     ) -> Option<Instant> {
         debug_assert_ne!(
@@ -72,7 +70,11 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
-        let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
+        let gain = match in_slow_start {
+            true => SLOW_START_GAIN,
+            false => GAIN,
+        };
+        let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second, gain);
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
@@ -104,7 +106,7 @@ impl Pacer {
         }
 
         let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = (window as f64 * 1.25 * elapsed_rtts).round() as u64;
+        let new_tokens = (window as f64 * gain * elapsed_rtts).round() as u64;
         self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
 
         // In the unlikely event that we're getting polled faster than tokens are generated, ensure
@@ -123,9 +125,8 @@ impl Pacer {
             .unwrap_or(Duration::MAX)
             / window;
 
-        // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
-        Some(now + (unscaled_delay / 5) * 4)
+        Some(now + unscaled_delay.div_f64(gain))
     }
 }
 
@@ -169,6 +170,7 @@ fn rate_limited_window(
     smoothed_rtt: Duration,
     window: u64,
     max_bytes_per_second: Option<u64>,
+    gain: f64,
 ) -> u64 {
     let Some(max_bytes_per_second) = max_bytes_per_second else {
         return window;
@@ -176,12 +178,22 @@ fn rate_limited_window(
 
     let rate_window = max_bytes_per_second as f64 * smoothed_rtt.as_secs_f64();
 
-    // the pacer refills tokens at x1.25 speed, so we shrink the window to cancel out the speedup
+    // the pacer refills tokens at `gain` speed, so we shrink the window to cancel out the speedup
     // (otherwise the actual sending rate could be higher than `max_bytes_per_second`)
-    let adjusted_rate_window = (rate_window / 1.25).round();
+    let adjusted_rate_window = (rate_window / gain).round();
 
     Ord::min(window, Ord::max(adjusted_rate_window as u64, 1))
 }
+
+/// Congestion windows to send per RTT
+///
+/// The value suggested in <https://www.rfc-editor.org/rfc/rfc9002.html#section-7.7>.
+const GAIN: f64 = 1.25;
+
+/// Congestion windows to send per RTT in slow start
+///
+/// Slow start doubles the window every RTT, so this is the rate the next RTT would use.
+const SLOW_START_GAIN: f64 = 2.0;
 
 /// Period of traffic to batch together on a reasonably fast connection
 const TARGET_BURST_INTERVAL: Duration = Duration::from_millis(2);
@@ -210,17 +222,24 @@ mod tests {
 
         assert!(
             Pacer::new(rtt, 30000, 1500, None, new_instant)
-                .delay(Duration::from_micros(0), 0, 1500, 1, old_instant)
+                .delay(Duration::from_micros(0), 0, 1500, 1, false, old_instant)
                 .is_none()
         );
         assert!(
             Pacer::new(rtt, 30000, 1500, None, new_instant)
-                .delay(Duration::from_micros(0), 1600, 1500, 1, old_instant)
+                .delay(Duration::from_micros(0), 1600, 1500, 1, false, old_instant)
                 .is_none()
         );
         assert!(
             Pacer::new(rtt, 30000, 1500, None, new_instant)
-                .delay(Duration::from_micros(0), 1500, 1500, 3000, old_instant)
+                .delay(
+                    Duration::from_micros(0),
+                    1500,
+                    1500,
+                    3000,
+                    false,
+                    old_instant
+                )
                 .is_none()
         );
     }
@@ -263,27 +282,27 @@ mod tests {
         assert_eq!(pacer.tokens, pacer.capacity);
         let initial_tokens = pacer.tokens;
 
-        pacer.delay(rtt, mtu as u64, mtu, window * 2, now);
+        pacer.delay(rtt, mtu as u64, mtu, window * 2, false, now);
         assert_eq!(
             pacer.capacity,
             (2 * window as u128 * TARGET_BURST_INTERVAL.as_nanos() / rtt.as_nanos()) as u64
         );
         assert_eq!(pacer.tokens, initial_tokens);
 
-        pacer.delay(rtt, mtu as u64, mtu, window / 2, now);
+        pacer.delay(rtt, mtu as u64, mtu, window / 2, false, now);
         assert_eq!(
             pacer.capacity,
             (window as u128 / 2 * TARGET_BURST_INTERVAL.as_nanos() / rtt.as_nanos()) as u64
         );
         assert_eq!(pacer.tokens, initial_tokens / 2);
 
-        pacer.delay(rtt, mtu as u64, mtu * 2, window, now);
+        pacer.delay(rtt, mtu as u64, mtu * 2, window, false, now);
         assert_eq!(
             pacer.capacity,
             (window as u128 * TARGET_BURST_INTERVAL.as_nanos() / rtt.as_nanos()) as u64
         );
 
-        pacer.delay(rtt, mtu as u64, 20_000, window, now);
+        pacer.delay(rtt, mtu as u64, 20_000, window, false, now);
         assert_eq!(pacer.capacity, 20_000_u64 * MIN_BURST_SIZE);
     }
 
@@ -299,7 +318,7 @@ mod tests {
 
         for _ in 0..packet_capacity {
             assert_eq!(
-                pacer.delay(rtt, mtu as u64, mtu, window, old_instant),
+                pacer.delay(rtt, mtu as u64, mtu, window, false, old_instant),
                 None,
                 "When capacity is available packets should be sent immediately"
             );
@@ -310,7 +329,7 @@ mod tests {
         let pace_duration = Duration::from_nanos((TARGET_BURST_INTERVAL.as_nanos() * 4 / 5) as u64);
 
         let actual_delay = pacer
-            .delay(rtt, mtu as u64, mtu, window, old_instant)
+            .delay(rtt, mtu as u64, mtu, window, false, old_instant)
             .expect("Send must be delayed")
             .duration_since(old_instant);
 
@@ -328,6 +347,7 @@ mod tests {
                 mtu as u64,
                 mtu,
                 window,
+                false,
                 old_instant + pace_duration / 2
             ),
             None
@@ -336,7 +356,7 @@ mod tests {
 
         for _ in 0..packet_capacity / 2 {
             assert_eq!(
-                pacer.delay(rtt, mtu as u64, mtu, window, old_instant),
+                pacer.delay(rtt, mtu as u64, mtu, window, false, old_instant),
                 None,
                 "When capacity is available packets should be sent immediately"
             );
@@ -351,6 +371,7 @@ mod tests {
                 mtu as u64,
                 mtu,
                 window,
+                false,
                 old_instant + pace_duration * 3 / 2
             ),
             None
@@ -367,14 +388,14 @@ mod tests {
 
         let mut pacer = Pacer::new(rtt, window, mtu, Some(2_000), old_instant);
         assert_eq!(
-            pacer.delay(rtt, 1_000, mtu, window, old_instant),
+            pacer.delay(rtt, 1_000, mtu, window, false, old_instant),
             None,
             "When capacity is available packets should be sent immediately"
         );
         pacer.on_transmit(mtu);
 
         let actual_delay = pacer
-            .delay(rtt, 1_000, mtu, window, old_instant)
+            .delay(rtt, 1_000, mtu, window, false, old_instant)
             .expect("Send must be delayed")
             .duration_since(old_instant);
 
@@ -389,6 +410,59 @@ mod tests {
 
         // Should be able to send after a while
         let now = old_instant + expected_delay / 2;
-        assert_eq!(pacer.delay(rtt, 500, mtu, window, now), None);
+        assert_eq!(pacer.delay(rtt, 500, mtu, window, false, now), None);
+    }
+
+    #[test]
+    fn paces_faster_in_slow_start() {
+        let window = 2_000_000u64;
+        let mtu = 1000;
+        let rtt = Duration::from_millis(50);
+        let now = Instant::now();
+
+        let mut pacer = Pacer::new(rtt, window, mtu, None, now);
+        let capacity = pacer.capacity;
+        pacer.tokens = 0;
+        let delay = pacer
+            .delay(rtt, mtu as u64, mtu, window, true, now)
+            .expect("Send must be delayed")
+            .duration_since(now);
+        assert_eq!(pacer.capacity, capacity);
+
+        let expected = TARGET_BURST_INTERVAL / 2;
+        // Allow up to 2ns difference due to rounding
+        assert!(
+            delay.abs_diff(expected) < Duration::from_nanos(2),
+            "expected ≈ {expected:?}, got {delay:?}"
+        );
+
+        // Half of the delay refills half of the tokens
+        assert_eq!(
+            pacer.delay(rtt, mtu as u64, mtu, window, true, now + expected / 2),
+            None
+        );
+        assert_eq!(pacer.tokens, capacity / 2);
+    }
+
+    #[test]
+    fn respects_rate_limit_in_slow_start() {
+        let window = 2_000_000u64;
+        let mtu = 1000;
+        let rtt = Duration::from_millis(50);
+        let now = Instant::now();
+
+        let mut pacer = Pacer::new(rtt, window, mtu, Some(2_000), now);
+        pacer.tokens = 0;
+        let delay = pacer
+            .delay(rtt, 1_000, mtu, window, true, now)
+            .expect("Send must be delayed")
+            .duration_since(now);
+
+        let expected = Duration::from_millis(500);
+        // Allow up to 2ns difference due to rounding
+        assert!(
+            delay.abs_diff(expected) < Duration::from_nanos(2),
+            "expected ≈ {expected:?}, got {delay:?}"
+        );
     }
 }
