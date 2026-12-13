@@ -41,6 +41,7 @@ mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
 mod assembler;
+use assembler::Assembler;
 pub use assembler::Chunk;
 
 mod cid_state;
@@ -2324,6 +2325,8 @@ impl Connection {
         }
         let space = &mut self.spaces[space_id];
         space.crypto = None;
+        // Data past a gap can no longer be read
+        space.crypto_stream = Assembler::new();
         space.time_of_last_ack_eliciting_packet = None;
         space.loss_time = None;
         let sent_packets = mem::take(&mut space.sent_packets);
@@ -3913,6 +3916,18 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn active_rem_cid_seq(&self) -> u64 {
         self.rem_cids.active_seq()
+    }
+
+    /// Send a CRYPTO frame in `space` that the TLS session did not write
+    #[cfg(test)]
+    pub(crate) fn queue_crypto(&mut self, space: SpaceId, frame: frame::Crypto) {
+        self.spaces[space].pending.crypto.push_back(frame);
+    }
+
+    /// Whether CRYPTO data received in `space` is still buffered
+    #[cfg(test)]
+    pub(crate) fn crypto_buffered(&self, space: SpaceId) -> bool {
+        !self.spaces[space].crypto_stream.is_empty()
     }
 
     /// Returns the detected maximum udp payload size for the current path
