@@ -241,9 +241,30 @@ impl<'a> SendStream<'a> {
     ///
     /// Returns the number of bytes successfully written.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
-        let prefix_len = self.write_limit_or_mark_blocked()?.min(data.len());
-        self.write_immediate(Bytes::copy_from_slice(&data[..prefix_len]));
-        Ok(prefix_len)
+        let prefix = &data[..self.write_limit_or_mark_blocked()?.min(data.len())];
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+
+        let max_send_data = self.state.max_send_data(self.id);
+        let stream = self
+            .state
+            .send
+            .get_mut(&self.id)
+            .unwrap() // Unwrap safety: write_limit() would have returned Err(ClosedStream)
+            .get_or_insert_with(|| Send::new(max_send_data));
+
+        let was_pending = stream.is_pending();
+        let buffered = stream.pending.buffered();
+        self.state.data_sent += prefix.len() as u64;
+        trace!(stream = %self.id, "wrote {} bytes", prefix.len());
+        stream.pending.write_slice(prefix);
+        // Joining a copy can release acknowledged storage that `buffered` then stops counting
+        self.state.buffered_data = self.state.buffered_data + stream.pending.buffered() - buffered;
+        if !was_pending {
+            self.state.pending.push_pending(self.id, stream.priority);
+        }
+        Ok(prefix.len())
     }
 
     /// Send data on the given stream
