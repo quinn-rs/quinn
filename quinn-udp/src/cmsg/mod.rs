@@ -227,8 +227,9 @@ pub(crate) trait CMsgHdr {
 #[cfg(unix)]
 pub(crate) const SEND_LEN: usize = 128;
 
+/// Leaves room for options the application enables on the socket, such as `IP_RECVTTL`
 #[cfg(unix)]
-pub(crate) const RECV_LEN: usize = 128;
+pub(crate) const RECV_LEN: usize = 256;
 
 #[cfg(all(test, unix))]
 mod tests {
