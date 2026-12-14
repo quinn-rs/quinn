@@ -5,22 +5,18 @@ use crate::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BandwidthEstimation {
-    total_acked: u64,
-    prev_total_acked: u64,
     acked_time: Option<Instant>,
     prev_acked_time: Option<Instant>,
-    total_sent: u64,
-    prev_total_sent: u64,
+    last_sent_bytes: u64,
     sent_time: Option<Instant>,
     prev_sent_time: Option<Instant>,
     max_filter: MinMax,
-    acked_at_last_window: u64,
+    bytes_acked_this_window: u64,
 }
 
 impl BandwidthEstimation {
     pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64) {
-        self.prev_total_sent = self.total_sent;
-        self.total_sent += bytes;
+        self.last_sent_bytes = bytes;
         self.prev_sent_time = self.sent_time;
         self.sent_time = Some(now);
     }
@@ -33,8 +29,7 @@ impl BandwidthEstimation {
         round: u64,
         app_limited: bool,
     ) {
-        self.prev_total_acked = self.total_acked;
-        self.total_acked += bytes;
+        self.bytes_acked_this_window = self.bytes_acked_this_window.saturating_add(bytes);
         self.prev_acked_time = self.acked_time;
         self.acked_time = Some(now);
 
@@ -43,20 +38,17 @@ impl BandwidthEstimation {
         };
 
         let send_rate = match self.sent_time {
-            Some(sent_time) if sent_time > prev_sent_time => Self::bw_from_delta(
-                self.total_sent - self.prev_total_sent,
-                sent_time - prev_sent_time,
-            )
-            .unwrap_or(0),
+            Some(sent_time) if sent_time > prev_sent_time => {
+                Self::bw_from_delta(self.last_sent_bytes, sent_time - prev_sent_time).unwrap_or(0)
+            }
             _ => u64::MAX, // will take the min of send and ack, so this is just a skip
         };
 
         let ack_rate = match self.prev_acked_time {
-            Some(prev_acked_time) => Self::bw_from_delta(
-                self.total_acked - self.prev_total_acked,
-                now - prev_acked_time,
-            )
-            .unwrap_or(0),
+            Some(prev_acked_time) => {
+                Self::bw_from_delta(bytes, now.saturating_duration_since(prev_acked_time))
+                    .unwrap_or(0)
+            }
             None => 0,
         };
 
@@ -67,11 +59,11 @@ impl BandwidthEstimation {
     }
 
     pub(crate) fn bytes_acked_this_window(&self) -> u64 {
-        self.total_acked - self.acked_at_last_window
+        self.bytes_acked_this_window
     }
 
     pub(crate) fn end_acks(&mut self, _current_round: u64, _app_limited: bool) {
-        self.acked_at_last_window = self.total_acked;
+        self.bytes_acked_this_window = 0;
     }
 
     pub(crate) fn get_estimate(&self) -> u64 {
@@ -83,9 +75,12 @@ impl BandwidthEstimation {
         if window_duration_ns == 0 {
             return None;
         }
-        let b_ns = bytes * 1_000_000_000;
-        let bytes_per_second = b_ns / (window_duration_ns as u64);
-        Some(bytes_per_second)
+        let bytes_per_second = (bytes as u128 * 1_000_000_000) / window_duration_ns;
+        Some(if bytes_per_second > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            bytes_per_second as u64
+        })
     }
 }
 
@@ -96,5 +91,42 @@ impl Display for BandwidthEstimation {
             "{:.3} MB/s",
             self.get_estimate() as f32 / (1024 * 1024) as f32
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bw_from_delta_does_not_truncate_long_duration() {
+        // 2^64 nanoseconds: truncating to u64 would divide by zero.
+        let delta = Duration::new(18_446_744_073, 709_551_616);
+        assert_eq!(BandwidthEstimation::bw_from_delta(1, delta), Some(0));
+    }
+
+    #[test]
+    fn bandwidth_samples_remain_nonzero_after_large_totals() {
+        let mut bw = BandwidthEstimation::default();
+        let start = Instant::now();
+
+        bw.on_sent(start, u64::MAX);
+        bw.on_ack(start + Duration::from_millis(10), start, u64::MAX, 0, true);
+        assert_eq!(bw.bytes_acked_this_window(), u64::MAX);
+        bw.end_acks(0, true);
+        assert_eq!(bw.bytes_acked_this_window(), 0);
+
+        let step = Duration::from_millis(10);
+        bw.on_sent(start + step, 1200);
+        bw.on_sent(start + step * 2, 1200);
+        bw.on_ack(start + step * 3, start + step, 1200, 1, false);
+        assert_eq!(bw.bytes_acked_this_window(), 1200);
+        assert_eq!(bw.get_estimate(), 60_000);
+        bw.end_acks(1, false);
+
+        bw.on_sent(start + step * 3, 1200);
+        bw.on_ack(start + step * 4, start + step * 2, 1200, 1, false);
+        assert_eq!(bw.bytes_acked_this_window(), 1200);
+        assert_eq!(bw.get_estimate(), 120_000);
     }
 }
