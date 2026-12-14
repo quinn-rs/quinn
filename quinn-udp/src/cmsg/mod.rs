@@ -225,7 +225,10 @@ pub(crate) trait CMsgHdr {
 }
 
 #[cfg(unix)]
-pub(crate) const LEN: usize = 128;
+pub(crate) const SEND_LEN: usize = 128;
+
+#[cfg(unix)]
+pub(crate) const RECV_LEN: usize = 128;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -239,10 +242,10 @@ mod tests {
     /// socket, so it can be run under Miri to check for aliasing violations.
     #[test]
     fn roundtrip() {
-        let mut buf = Aligned([0u8; LEN]);
+        let mut buf = Aligned([0u8; SEND_LEN]);
         let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
         hdr.msg_control = buf.0.as_mut_ptr() as _;
-        hdr.msg_controllen = LEN as _;
+        hdr.msg_controllen = SEND_LEN as _;
 
         let mut encoder = unsafe { Encoder::new(&mut hdr) };
         encoder.push(1, 2, 0x1234_5678u32);
