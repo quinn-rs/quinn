@@ -668,6 +668,11 @@ fn recv_via_recvmmsg(
         ) as isize
     })?;
     for i in 0..(msg_count as usize) {
+        debug_assert_eq!(
+            hdrs[i].msg_hdr.msg_flags & libc::MSG_CTRUNC,
+            0,
+            "received control messages exceed the control buffer"
+        );
         meta[i] = decode_recv(&names[i], &hdrs[i].msg_hdr, hdrs[i].msg_len as usize)?;
     }
     Ok(msg_count as usize)
@@ -704,6 +709,11 @@ pub(crate) fn recv_single(
             break n;
         }
     };
+    debug_assert_eq!(
+        hdr.msg_flags & libc::MSG_CTRUNC,
+        0,
+        "received control messages exceed the control buffer"
+    );
     meta[0] = decode_recv(&name, &hdr, n as usize)?;
     Ok(1)
 }
