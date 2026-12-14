@@ -1955,7 +1955,7 @@ impl Connection {
             if space == SpaceId::Data {
                 // Skip ApplicationData until handshake completes.
                 if self.is_handshaking() {
-                    return result;
+                    break;
                 }
                 // Include max_ack_delay and backoff for ApplicationData.
                 duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
@@ -1969,7 +1969,23 @@ impl Connection {
                 result = Some((pto, space));
             }
         }
-        result
+        if result.is_some() || !self.is_handshaking() {
+            return result;
+        }
+
+        // Handshake data that was declared lost is not in flight, so its space has no probe
+        // timeout of its own. If only 1-RTT packets are in flight, which are skipped above, and
+        // they fill the congestion window, that data would never be sent again and the handshake
+        // would stall until the idle timeout. Arm a probe timeout for the earliest space that
+        // has data waiting instead.
+        for space in [SpaceId::Initial, SpaceId::Handshake] {
+            let space_state = &self.spaces[space];
+            if space_state.crypto.is_some() && !space_state.pending.is_empty(&self.streams) {
+                let since = space_state.time_of_last_ack_eliciting_packet.unwrap_or(now);
+                return Some((since + duration, space));
+            }
+        }
+        None
     }
 
     fn peer_completed_address_validation(&self) -> bool {
