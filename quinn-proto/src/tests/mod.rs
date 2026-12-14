@@ -5976,3 +5976,70 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.spurious_congestion_events, 1);
 }
+
+/// Handshake data that loss detection declared lost must be sent again even
+/// when only 1-RTT packets remain in flight. Here the server writes 0.5-RTT
+/// data, the client misses one of the server's Handshake packets, and the
+/// 0.5-RTT packets the client cannot decrypt yet keep the server's window
+/// full. The Handshake space then has data waiting but nothing in flight, and
+/// no probe timeout is armed for any space while the handshake runs.
+#[test]
+fn handshake_data_lost_behind_half_rtt_data_is_sent_again() {
+    let _guard = subscribe();
+    // A longer certificate chain spreads the server's Handshake data over
+    // several packets, so one of them can be lost on its own.
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into());
+    let crypto = QuicServerConfig::inner(vec![cert; 8], key).unwrap();
+    let server_config =
+        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap()));
+    let mut pair = Pair::new(Default::default(), server_config);
+    pair.latency = Duration::from_millis(10);
+
+    let start = pair.time;
+    let client_ch = pair.begin_connect(client_config());
+    let mut server_ch = None;
+    let mut dropped = false;
+    while !dropped {
+        pair.drive_client();
+        pair.server.drive(pair.time, pair.client.addr);
+        if server_ch.is_none()
+            && let Some(ch) = pair.server.connections.keys().next().copied()
+        {
+            // 0.5-RTT data, enough to fill the server's congestion window.
+            let s = pair.server_streams(ch).open(Dir::Uni).unwrap();
+            pair.server_send(ch, s).write(&[0xAB; 60_000]).unwrap();
+            pair.server.drive_outgoing(pair.time);
+            server_ch = Some(ch);
+        }
+        // Lose the first datagram that starts with a Handshake packet and
+        // does not also carry the ServerHello.
+        if let Some(i) =
+            pair.server.outbound.iter().position(|(_, b)| {
+                b[0] & packet::LONG_HEADER_FORM != 0 && (b[0] >> 4) & 0b11 == 0b10
+            })
+        {
+            pair.server.outbound.remove(i);
+            dropped = true;
+        }
+        pair.drive_server();
+        assert!(pair.step());
+    }
+
+    // Without a probe timeout for the waiting Handshake data, the handshake
+    // only ends when the 30 s idle timeout closes the connection.
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(
+            pair.time - start < Duration::from_secs(2),
+            "the handshake stalled behind 0.5-RTT data"
+        );
+        assert!(pair.step(), "the connection went idle during the handshake");
+    }
+    assert!(
+        pair.server_conn_mut(server_ch.unwrap())
+            .stats()
+            .path
+            .lost_packets
+            >= 1
+    );
+}
