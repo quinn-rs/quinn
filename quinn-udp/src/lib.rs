@@ -76,6 +76,10 @@ mod log {
     #[cfg(feature = "tracing-log")]
     pub(crate) use tracing::{debug, error, info, trace, warn};
 
+    // `tracing` is also exposed as a standalone feature for compatibility.
+    #[cfg(all(feature = "tracing", not(feature = "tracing-log")))]
+    use tracing as _;
+
     #[cfg(not(any(feature = "log", feature = "tracing-log")))]
     mod no_op {
         macro_rules! trace    ( ($($tt:tt)*) => {{}} );

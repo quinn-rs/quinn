@@ -11,6 +11,12 @@
 use std::{any::Any, str, sync::Arc};
 
 use bytes::BytesMut;
+// The verifier can be enabled without choosing a rustls crypto provider.
+#[cfg(all(
+    feature = "platform-verifier",
+    not(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))
+))]
+use rustls_platform_verifier as _;
 
 use crate::{
     ConnectError, Side, TransportError, shared::ConnectionId,
