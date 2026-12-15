@@ -15,7 +15,7 @@ rust-version.workspace = true
 [features]
 # NOTE: Please keep this in sync with the feature list in `.github/workflows/codecov.yml`, see
 # comment in that file for more information.
-default = ["tracing-log", "platform-verifier", "runtime-tokio", "rustls-ring", "bloom"]
+default = ["tracing-log", "platform-verifier", "runtime-tokio", "rustls", "aws-lc-rs", "bloom"]
 # Enables `Endpoint::client` and `Endpoint::server` conveniences
 aws-lc-rs = ["proto/aws-lc-rs"]
 aws-lc-rs-fips = ["proto/aws-lc-rs-fips"]
@@ -25,14 +25,10 @@ bloom = ["proto/bloom"]
 lock_tracking = []
 # Provides `ClientConfig::with_platform_verifier()` convenience method
 platform-verifier = ["proto/platform-verifier"]
-# For backwards compatibility, `rustls` forwards to `rustls-ring`
-rustls = ["rustls-ring"]
-# Enable rustls with the `aws-lc-rs` crypto provider
-rustls-aws-lc-rs = ["dep:rustls", "aws-lc-rs", "proto/rustls-aws-lc-rs", "proto/aws-lc-rs"]
-rustls-aws-lc-rs-fips = ["dep:rustls", "aws-lc-rs-fips", "proto/rustls-aws-lc-rs-fips", "proto/aws-lc-rs-fips"]
-# Enable rustls with the `ring` crypto provider
-rustls-ring = ["dep:rustls", "ring", "proto/rustls-ring", "proto/ring"]
-# Enable the `ring` crypto provider.
+# Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
+# `CryptoProvider`
+rustls = ["dep:rustls", "proto/rustls"]
+# Use `ring` for Quinn's own cryptography; this does not select the rustls `CryptoProvider`.
 # Outside wasm*-unknown-unknown targets, this enables `Endpoint::client` and `Endpoint::server` conveniences.
 ring = ["proto/ring"]
 runtime-tokio = ["tokio/time", "tokio/rt", "tokio/net"]
@@ -48,7 +44,7 @@ qlog = ["proto/qlog"]
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 
-__rustls-post-quantum-test =  ["rustls-aws-lc-rs"]
+__rustls-post-quantum-test =  ["rustls", "aws-lc-rs"]
 
 [dependencies]
 async-io = { workspace = true, optional = true }
@@ -92,23 +88,23 @@ workspace = true
 
 [[example]]
 name = "server"
-required-features = ["rustls-ring"]
+required-features = ["rustls", "ring"]
 
 [[example]]
 name = "client"
-required-features = ["rustls-ring"]
+required-features = ["rustls", "ring"]
 
 [[example]]
 name = "insecure_connection"
-required-features = ["rustls-ring"]
+required-features = ["rustls", "ring"]
 
 [[example]]
 name = "single_socket"
-required-features = ["rustls-ring"]
+required-features = ["rustls", "ring"]
 
 [[example]]
 name = "connection"
-required-features = ["rustls-ring"]
+required-features = ["rustls", "ring"]
 
 [[test]]
 name = "post_quantum"
@@ -117,8 +113,8 @@ required-features = ["__rustls-post-quantum-test"]
 [[bench]]
 name = "bench"
 harness = false
-required-features = ["rustls-ring"]
+required-features = ["rustls", "ring"]
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
-features = ["lock_tracking", "rustls-aws-lc-rs", "rustls-ring", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log"]
+features = ["lock_tracking", "rustls", "aws-lc-rs", "ring", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log"]
