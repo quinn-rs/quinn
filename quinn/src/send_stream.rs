@@ -496,7 +496,7 @@ impl From<StoppedError> for io::Error {
     }
 }
 
-#[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+#[cfg(all(test, feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 mod tests {
     use std::{
         net::UdpSocket,
