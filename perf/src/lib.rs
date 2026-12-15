@@ -11,7 +11,7 @@ use quinn::{
     udp::UdpSocketState,
     AckFrequencyConfig, TransportConfig, VarInt,
 };
-use rustls::crypto::ring::cipher_suite;
+use rustls::crypto::aws_lc_rs::cipher_suite;
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::warn;
 

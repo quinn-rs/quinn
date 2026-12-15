@@ -63,7 +63,7 @@ pub async fn connect_client(
     let mut roots = RootCertStore::empty();
     roots.add(server_cert)?;
 
-    let default_provider = rustls::crypto::ring::default_provider();
+    let default_provider = rustls::crypto::aws_lc_rs::default_provider();
     let provider = rustls::crypto::CryptoProvider {
         cipher_suites: vec![opt.cipher.as_rustls()],
         ..default_provider
@@ -76,7 +76,7 @@ pub async fn connect_client(
         .with_no_client_auth();
 
     // Initial packets always use AES-128-GCM, independent of the negotiated cipher suite
-    let initial = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+    let initial = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
         .and_then(|suite| suite.quic_suite())
         .unwrap();
@@ -237,7 +237,7 @@ pub enum CipherSuite {
 
 impl CipherSuite {
     pub fn as_rustls(self) -> rustls::SupportedCipherSuite {
-        use rustls::crypto::ring::cipher_suite;
+        use rustls::crypto::aws_lc_rs::cipher_suite;
         match self {
             Self::Aes128 => cipher_suite::TLS13_AES_128_GCM_SHA256,
             Self::Aes256 => cipher_suite::TLS13_AES_256_GCM_SHA384,

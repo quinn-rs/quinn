@@ -12,7 +12,7 @@ clap = { workspace = true }
 hdrhistogram = { workspace = true }
 quinn = { path = "../quinn", features = ["ring"] }
 rcgen = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
