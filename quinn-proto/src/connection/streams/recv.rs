@@ -559,4 +559,49 @@ mod tests {
             "stream flow control credit isn't issued after stop"
         );
     }
+
+    #[test]
+    fn unordered_stream_ingest_rejects_excessive_gaps() {
+        use crate::TransportErrorCode;
+        use crate::connection::assembler::MAX_CHUNKS;
+
+        const RECV_WINDOW: u64 = 1 << 20;
+        let mut s = Recv::new(RECV_WINDOW);
+        s.assembler.ensure_ordering(false).unwrap();
+        let mut data_recvd = 0u64;
+
+        for i in 0..MAX_CHUNKS as u64 {
+            let (new_bytes, is_closed) = s
+                .ingest(
+                    frame::Stream {
+                        id: StreamId::new(Side::Client, Dir::Uni, 0),
+                        offset: i * 2,
+                        fin: false,
+                        data: Bytes::from_static(b"a"),
+                    },
+                    1,
+                    data_recvd,
+                    data_recvd + RECV_WINDOW,
+                )
+                .unwrap();
+            data_recvd += new_bytes;
+            assert!(!is_closed);
+            assert!(s.assembler.read(usize::MAX, false).is_some());
+        }
+
+        let err = s
+            .ingest(
+                frame::Stream {
+                    id: StreamId::new(Side::Client, Dir::Uni, 0),
+                    offset: (MAX_CHUNKS as u64) * 2,
+                    fin: false,
+                    data: Bytes::from_static(b"a"),
+                },
+                1,
+                data_recvd,
+                data_recvd + RECV_WINDOW,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, TransportErrorCode::INTERNAL_ERROR);
+    }
 }
