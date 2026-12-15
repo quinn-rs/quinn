@@ -133,7 +133,11 @@ fn configure_connector(node_cert: CertificateDer<'static>) -> quinn::ClientConfi
     let mut transport_config = TransportConfig::default();
     transport_config.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
 
-    let mut peer_cfg = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    let mut peer_cfg = quinn::ClientConfig::with_root_certificates(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .unwrap();
     peer_cfg.transport_config(Arc::new(transport_config));
     peer_cfg
 }
@@ -141,8 +145,12 @@ fn configure_connector(node_cert: CertificateDer<'static>) -> quinn::ClientConfi
 /// Builds listener configuration along with its certificate.
 fn configure_listener() -> (quinn::ServerConfig, CertificateDer<'static>) {
     let (our_cert, our_priv_key) = gen_cert();
-    let mut our_cfg =
-        quinn::ServerConfig::with_single_cert(vec![our_cert.clone()], our_priv_key.into()).unwrap();
+    let mut our_cfg = quinn::ServerConfig::with_single_cert(
+        vec![our_cert.clone()],
+        our_priv_key.into(),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .unwrap();
 
     let transport_config = Arc::get_mut(&mut our_cfg.transport).unwrap();
     transport_config.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));

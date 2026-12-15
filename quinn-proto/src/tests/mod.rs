@@ -1460,6 +1460,29 @@ fn alpn_after_hello_retry() {
     assert!(ready);
 }
 
+#[test]
+fn provider_without_initial_suite() {
+    let _guard = subscribe();
+    let mut provider = test_provider();
+    provider
+        .cipher_suites
+        .retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+    let provider = Arc::new(provider);
+    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+
+    assert_matches!(
+        ServerConfig::with_single_cert(vec![cert], key.into(), provider.clone()),
+        Err(rustls::Error::Other(e)) if e.0.is::<crypto::rustls::NoInitialCipherSuite>()
+    );
+    assert_matches!(
+        ClientConfig::with_root_certificates(Arc::new(roots), provider),
+        Err(rustls::Error::Other(e)) if e.0.is::<crypto::rustls::NoInitialCipherSuite>()
+    );
+}
+
 pub(crate) fn test_provider() -> CryptoProvider {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     use rustls::crypto::aws_lc_rs::default_provider;

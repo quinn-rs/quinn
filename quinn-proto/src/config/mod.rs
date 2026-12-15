@@ -6,7 +6,11 @@ use std::{
 };
 
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+use rustls::OtherError;
+#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use rustls::client::WebPkiServerVerifier;
+#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+use rustls::crypto::CryptoProvider;
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
@@ -16,7 +20,7 @@ use crate::BloomTokenLog;
 #[cfg(not(feature = "bloom"))]
 use crate::NoneTokenLog;
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-use crate::crypto::rustls::{QuicServerConfig, configured_provider};
+use crate::crypto::rustls::QuicServerConfig;
 use crate::{
     DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
     TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
@@ -373,13 +377,17 @@ impl ServerConfig {
 impl ServerConfig {
     /// Create a server config with the given certificate chain to be presented to clients
     ///
-    /// Uses a randomized handshake token key.
+    /// Uses a randomized handshake token key. Fails if `provider` lacks TLS 1.3 or the initial
+    /// cipher suite. The latter error is a [`NoInitialCipherSuite`] in [`rustls::Error::Other`].
+    ///
+    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
     pub fn with_single_cert(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
+        provider: Arc<CryptoProvider>,
     ) -> Result<Self, rustls::Error> {
         Ok(Self::with_crypto(Arc::new(QuicServerConfig::new(
-            cert_chain, key,
+            cert_chain, key, provider,
         )?)))
     }
 }
@@ -617,20 +625,38 @@ impl ClientConfig {
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 impl ClientConfig {
     /// Create a client configuration that trusts the platform's native roots
+    ///
+    /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite. The latter error is a
+    /// [`NoInitialCipherSuite`] in [`rustls::Error::Other`].
+    ///
+    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
     #[cfg(feature = "platform-verifier")]
-    pub fn try_with_platform_verifier() -> Result<Self, rustls::Error> {
+    pub fn try_with_platform_verifier(
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, rustls::Error> {
         Ok(Self::new(Arc::new(
-            crypto::rustls::QuicClientConfig::with_platform_verifier()?,
+            crypto::rustls::QuicClientConfig::with_platform_verifier(provider)?,
         )))
     }
 
     /// Create a client configuration that trusts specified trust anchors
+    ///
+    /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite, or if `roots` is empty. The
+    /// last two errors are a [`NoInitialCipherSuite`] or a [`VerifierBuilderError`] in
+    /// [`rustls::Error::Other`].
+    ///
+    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
+    /// [`VerifierBuilderError`]: rustls::client::VerifierBuilderError
     pub fn with_root_certificates(
         roots: Arc<rustls::RootCertStore>,
-    ) -> Result<Self, rustls::client::VerifierBuilderError> {
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, rustls::Error> {
         Ok(Self::new(Arc::new(crypto::rustls::QuicClientConfig::new(
-            WebPkiServerVerifier::builder_with_provider(roots, configured_provider()).build()?,
-        ))))
+            WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .build()
+                .map_err(|e| OtherError(Arc::new(e)))?,
+            provider,
+        )?)))
     }
 }
 
