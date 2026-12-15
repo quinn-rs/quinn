@@ -48,7 +48,7 @@ qlog = ["proto/qlog"]
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 
-__rustls-post-quantum-test =  ["rustls/prefer-post-quantum", "rustls-aws-lc-rs"]
+__rustls-post-quantum-test =  ["rustls-aws-lc-rs"]
 
 [dependencies]
 async-io = { workspace = true, optional = true }
@@ -78,6 +78,7 @@ bencher = { workspace = true }
 directories-next = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
 tracing-subscriber = { workspace = true }

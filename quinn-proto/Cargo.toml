@@ -69,6 +69,13 @@ rcgen = { workspace = true }
 tracing-subscriber = { workspace = true }
 wasm-bindgen-test = { workspace = true }
 
+# The rustls provider for tests; aws-lc-rs does not build for wasm*-unknown-unknown
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+rustls = { workspace = true, features = ["ring"] }
+
 [lints]
 workspace = true
 

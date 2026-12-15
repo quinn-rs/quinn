@@ -44,7 +44,7 @@ pub async fn run(opt: Opt) -> Result<()> {
         }
     };
 
-    let default_provider = rustls::crypto::ring::default_provider();
+    let default_provider = rustls::crypto::aws_lc_rs::default_provider();
     let provider = rustls::crypto::CryptoProvider {
         cipher_suites: PERF_CIPHER_SUITES.into(),
         ..default_provider
