@@ -51,7 +51,10 @@ fn configure_client(
         certs.add(CertificateDer::from(*cert))?;
     }
 
-    Ok(ClientConfig::with_root_certificates(Arc::new(certs))?)
+    Ok(ClientConfig::with_root_certificates(
+        Arc::new(certs),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )?)
 }
 
 /// Returns default server configuration along with its certificate.
@@ -61,8 +64,11 @@ fn configure_server()
     let cert_der = CertificateDer::from(cert.cert);
     let priv_key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 
-    let mut server_config =
-        ServerConfig::with_single_cert(vec![cert_der.clone()], priv_key.into())?;
+    let mut server_config = ServerConfig::with_single_cert(
+        vec![cert_der.clone()],
+        priv_key.into(),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )?;
     let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(0_u8.into());
 

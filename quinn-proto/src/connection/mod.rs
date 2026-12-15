@@ -4379,7 +4379,11 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let config = crate::ClientConfig::with_root_certificates(
+            Arc::new(roots),
+            Arc::new(crate::tests::test_provider()),
+        )
+        .unwrap();
         // With 40 bytes of header overhead, a 16-byte tag, and a 35-byte ACK,
         // a 1084-byte token leaves exactly ConnectionClose::SIZE_BOUND bytes.
         for (token_len, ack_fits) in [

@@ -19,7 +19,7 @@ use rustls::{
 };
 use tracing::{info_span, trace};
 
-use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
+use super::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use super::*;
 use crate::{Accepting, Duration, Instant};
 
@@ -663,7 +663,7 @@ fn server_crypto_inner(
         )
     });
 
-    let mut config = QuicServerConfig::inner(vec![cert], key).unwrap();
+    let mut config = QuicServerConfig::inner(vec![cert], key, Arc::new(test_provider())).unwrap();
     if let Some(alpn) = alpn {
         config.alpn_protocols = alpn;
     }
@@ -704,11 +704,14 @@ fn client_crypto_inner(
         roots.add(cert).unwrap();
     }
 
+    let provider = Arc::new(test_provider());
     let mut inner = QuicClientConfig::inner(
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), configured_provider())
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
             .unwrap(),
-    );
+        provider,
+    )
+    .unwrap();
     inner.key_log = Arc::new(KeyLogFile::new());
     if let Some(alpn) = alpn {
         inner.alpn_protocols = alpn;
