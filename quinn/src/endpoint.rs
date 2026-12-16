@@ -575,6 +575,7 @@ impl State {
                 &mut self.inner,
                 &mut **socket,
                 &mut self.sender,
+                &mut self.stats,
                 &*self.runtime,
             );
             if poll_res.is_err() {
@@ -586,6 +587,7 @@ impl State {
             &mut self.inner,
             &mut *self.socket,
             &mut self.sender,
+            &mut self.stats,
             &*self.runtime,
         );
         self.recv_state.recv_limiter.finish_cycle(get_time);
@@ -897,6 +899,7 @@ impl RecvState {
         endpoint: &mut proto::Endpoint,
         socket: &mut dyn AsyncUdpSocket,
         sender: &mut Pin<Box<dyn UdpSender>>,
+        stats: &mut EndpointStats,
         runtime: &dyn Runtime,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
@@ -948,6 +951,7 @@ impl RecvState {
                                     if self.connections.close.is_none() {
                                         self.incoming.push_back(incoming);
                                     } else {
+                                        stats.refused_handshakes += 1;
                                         let transmit =
                                             endpoint.refuse(incoming, &mut response_buffer);
                                         respond(transmit, &response_buffer, sender);
@@ -1102,6 +1106,7 @@ mod tests {
                         &mut endpoint,
                         &mut socket,
                         &mut sender,
+                        &mut EndpointStats::default(),
                         &TokioRuntime,
                     )
                     .unwrap();

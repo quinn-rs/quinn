@@ -128,6 +128,38 @@ async fn close_endpoint() {
     }
 }
 
+#[tokio::test]
+async fn closed_endpoint_counts_refused_handshakes() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(2 * TIMEOUT);
+    let client = factory.endpoint_with_config(transport);
+
+    server.close(0u32.into(), b"closing");
+    assert_eq!(server.stats().refused_handshakes, 0);
+    match timeout(
+        TIMEOUT,
+        client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap(),
+    )
+    .await
+    .expect("connection attempt should be refused promptly")
+    {
+        Err(crate::ConnectionError::ConnectionClosed(close)) => {
+            assert_eq!(
+                close.error_code,
+                proto::TransportErrorCode::CONNECTION_REFUSED
+            );
+        }
+        other => panic!("expected CONNECTION_REFUSED, got {other:?}"),
+    }
+    assert_eq!(server.stats().refused_handshakes, 1);
+}
+
 #[test]
 fn local_addr() {
     let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
