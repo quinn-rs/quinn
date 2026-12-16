@@ -7,12 +7,12 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::hmac;
 use bytes::{Bytes, BytesMut};
 use hex_literal::hex;
 use rand::Rng;
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring::hmac;
 use rustls::{
     AlertDescription, RootCertStore,

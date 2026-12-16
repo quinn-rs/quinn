@@ -1,9 +1,9 @@
-// Cargo features are additive. If both backends are enabled, use ring here.
-#[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
-use aws_lc_rs as _;
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+// Cargo features are additive. If both backends are enabled, use aws-lc-rs here.
+#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::{aead, error, hkdf, hmac};
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+use ring as _;
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring::{aead, error, hkdf, hmac};
 
 use crate::crypto::{self, CryptoError};

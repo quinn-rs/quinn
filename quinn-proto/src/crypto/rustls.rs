@@ -1,9 +1,9 @@
 use std::{any::Any, io, str, sync::Arc};
 
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::aead;
 use bytes::BytesMut;
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring::aead;
 pub use rustls::Error;
 use rustls::{
