@@ -32,7 +32,7 @@ use crate::{
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
     packet::{Header, InitialHeader, PacketNumber},
-    shared::{ConnectionEventInner, DatagramConnectionEvent},
+    shared::{ConnectionEventInner, ConnectionId, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
 };
 mod util;
@@ -111,6 +111,167 @@ fn pending_incoming_can_retry_after_disabling_server() {
         iter::from_fn(|| pair.client_conn_mut(client_ch).poll())
             .any(|event| matches!(event, Event::Connected))
     );
+}
+
+#[test]
+fn retry_avoids_live_connection_ids() {
+    let _guard = subscribe();
+    let shared = Arc::new(Mutex::new(CollidingGeneratorState {
+        issued: Vec::new(),
+        armed: None,
+        stuck: None,
+        stuck_calls: 0,
+    }));
+    let factory_shared = shared.clone();
+    let cid_generator_factory: Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync> =
+        Arc::new(move || {
+            Box::new(CollidingConnectionIdGenerator {
+                inner: RandomConnectionIdGenerator::default(),
+                shared: factory_shared.clone(),
+            })
+        });
+    let server = Endpoint::new(
+        Arc::new(EndpointConfig {
+            connection_id_generator_factory: cid_generator_factory,
+            ..EndpointConfig::default()
+        }),
+        Some(Arc::new(server_config())),
+        true,
+    );
+    let client = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
+    let mut pair = Pair::new_from_endpoint(client, server);
+
+    // Connect client A and keep it up.
+    let (client_ch_a, _server_ch_a) = pair.connect();
+    let _ = client_ch_a;
+    // Arm the generator to hand the Retry a CID already held by A's connection.
+    let live_cid = shared.lock().unwrap().issued[0];
+    shared.lock().unwrap().armed = Some(live_cid);
+
+    // Client B connects; hold its incoming so we can retry it.
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    let client_ch_b = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+    let incoming = pair.server.waiting_incoming.pop().unwrap();
+    pair.server.retry(incoming);
+    pair.server.handle_incoming = Box::new(|incoming| {
+        assert!(incoming.remote_address_validated());
+        IncomingConnectionBehavior::Accept
+    });
+    pair.drive();
+    pair.server.assert_accept();
+    assert!(
+        iter::from_fn(|| pair.client_conn_mut(client_ch_b).poll())
+            .any(|event| matches!(event, Event::Connected))
+    );
+}
+
+#[test]
+fn retry_refuses_when_cid_space_exhausted() {
+    let _guard = subscribe();
+    let shared = Arc::new(Mutex::new(CollidingGeneratorState {
+        issued: Vec::new(),
+        armed: None,
+        stuck: None,
+        stuck_calls: 0,
+    }));
+    let factory_shared = shared.clone();
+    let cid_generator_factory: Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync> =
+        Arc::new(move || {
+            Box::new(CollidingConnectionIdGenerator {
+                inner: RandomConnectionIdGenerator::default(),
+                shared: factory_shared.clone(),
+            })
+        });
+    let server = Endpoint::new(
+        Arc::new(EndpointConfig {
+            connection_id_generator_factory: cid_generator_factory,
+            ..EndpointConfig::default()
+        }),
+        Some(Arc::new(server_config())),
+        true,
+    );
+    let client = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
+    let mut pair = Pair::new_from_endpoint(client, server);
+
+    // Connect client A and keep it up.
+    let (client_ch_a, _server_ch_a) = pair.connect();
+    let _ = client_ch_a;
+    let live_cid = shared.lock().unwrap().issued[0];
+
+    // Client B connects; hold its incoming so we can retry it.
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    let client_ch_b = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+    let incoming = pair.server.waiting_incoming.pop().unwrap();
+
+    // From here the generator can only produce A's CID.
+    shared.lock().unwrap().stuck = Some(live_cid);
+    pair.server.retry(incoming);
+    // 64 bounded attempts, plus one ID for the refusal's Initial close.
+    assert_eq!(shared.lock().unwrap().stuck_calls, 65);
+
+    // B is refused outright rather than left to time out.
+    pair.drive();
+    assert!(
+        iter::from_fn(|| pair.client_conn_mut(client_ch_b).poll())
+            .any(|event| matches!(event, Event::ConnectionLost { .. }))
+    );
+}
+
+#[test]
+fn two_simultaneous_connections() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_client_ch_a, _server_ch_a) = pair.connect();
+    let client_ch_b = pair.begin_connect(client_config());
+    pair.drive();
+    pair.server.assert_accept();
+    assert!(
+        iter::from_fn(|| pair.client_conn_mut(client_ch_b).poll())
+            .any(|event| matches!(event, Event::Connected))
+    );
+}
+
+struct CollidingGeneratorState {
+    issued: Vec<ConnectionId>,
+    /// Returned once instead of a fresh CID, then cleared.
+    armed: Option<ConnectionId>,
+    /// Returned on every call, simulating an exhausted CID space.
+    stuck: Option<ConnectionId>,
+    stuck_calls: usize,
+}
+
+/// Records issued CIDs and can be armed to force a collision with a live one.
+struct CollidingConnectionIdGenerator {
+    inner: RandomConnectionIdGenerator,
+    shared: Arc<Mutex<CollidingGeneratorState>>,
+}
+
+impl ConnectionIdGenerator for CollidingConnectionIdGenerator {
+    fn generate_cid(&mut self) -> ConnectionId {
+        let mut state = self.shared.lock().unwrap();
+        if let Some(cid) = state.stuck {
+            state.stuck_calls += 1;
+            return cid;
+        }
+        if let Some(cid) = state.armed.take() {
+            return cid;
+        }
+        let cid = self.inner.generate_cid();
+        state.issued.push(cid);
+        cid
+    }
+
+    fn cid_len(&self) -> usize {
+        self.inner.cid_len()
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        self.inner.cid_lifetime()
+    }
 }
 
 #[test]
