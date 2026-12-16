@@ -321,8 +321,11 @@ impl Endpoint {
 
     /// Close all of this endpoint's connections immediately and cease accepting new connections.
     ///
+    /// Incoming connection attempts that have not yet been returned by [`accept()`] are refused.
+    ///
     /// See [`Connection::close()`] for details.
     ///
+    /// [`accept()`]: Endpoint::accept
     /// [`Connection::close()`]: crate::Connection::close
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
@@ -334,6 +337,9 @@ impl Endpoint {
                 error_code,
                 reason: reason.clone(),
             });
+        }
+        while let Some(incoming) = endpoint.recv_state.incoming.pop_front() {
+            endpoint.refuse(incoming);
         }
         self.inner.shared.incoming.notify_waiters();
     }
@@ -360,6 +366,11 @@ impl Endpoint {
             }
             .await;
         }
+    }
+
+    #[cfg(all(test, feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    pub(crate) fn incoming_len(&self) -> usize {
+        self.inner.state.lock().unwrap().recv_state.incoming.len()
     }
 }
 

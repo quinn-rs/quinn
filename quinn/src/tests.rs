@@ -1251,6 +1251,60 @@ async fn rebind_recv() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn close_refuses_queued_incoming() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let server_addr = server.local_addr().unwrap();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let client_without_retransmits = || {
+        let mut transport = TransportConfig::default();
+        transport.initial_rtt(2 * TIMEOUT);
+        factory.endpoint_with_config(transport)
+    };
+    let clients = [client_without_retransmits(), client_without_retransmits()];
+    let attempts = clients
+        .iter()
+        .map(|client| client.connect(server_addr, "localhost").unwrap())
+        .collect::<Vec<_>>();
+
+    timeout(TIMEOUT, async {
+        while server.incoming_len() < clients.len() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("connection attempts should be queued");
+
+    server.close(0u32.into(), b"closing");
+    assert!(
+        timeout(TIMEOUT, server.accept())
+            .await
+            .expect("accept should not hang after close")
+            .is_none()
+    );
+    for attempt in attempts {
+        match timeout(TIMEOUT, attempt)
+            .await
+            .expect("queued attempt should be refused by close()")
+        {
+            Err(crate::ConnectionError::ConnectionClosed(close)) => {
+                assert_eq!(
+                    close.error_code,
+                    proto::TransportErrorCode::CONNECTION_REFUSED
+                );
+            }
+            other => panic!("expected CONNECTION_REFUSED, got {other:?}"),
+        }
+    }
+    assert_eq!(server.stats().refused_handshakes, clients.len() as u64);
+
+    server.close(0u32.into(), b"closing");
+    assert_eq!(server.stats().refused_handshakes, clients.len() as u64);
+    wait_idle(&server).await;
+}
+
 /// Verify endpoint behavior while a connection is between `start_accept` and `finish_accept`:
 /// `open_connections` must be 0, and `wait_idle` must not complete while `pending_accepts > 0`.
 /// After the accept completes and the connection is closed, `wait_idle` must resolve.
