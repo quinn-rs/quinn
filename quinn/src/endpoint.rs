@@ -515,10 +515,7 @@ impl EndpointInner {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.stats.refused_handshakes += 1;
-        let mut response_buffer = Vec::new();
-        let transmit = state.inner.refuse(incoming, &mut response_buffer);
-        respond(transmit, &response_buffer, &mut state.sender);
+        state.refuse(incoming);
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
@@ -628,6 +625,13 @@ impl State {
         }
 
         true
+    }
+
+    fn refuse(&mut self, incoming: proto::Incoming) {
+        self.stats.refused_handshakes += 1;
+        let mut response_buffer = Vec::new();
+        let transmit = self.inner.refuse(incoming, &mut response_buffer);
+        respond(transmit, &response_buffer, &mut self.sender);
     }
 
     fn is_idle(&self) -> bool {
