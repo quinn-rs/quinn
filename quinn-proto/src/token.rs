@@ -409,9 +409,9 @@ impl fmt::Display for ResetToken {
 #[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
 mod test {
     use super::*;
-    #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+    #[cfg(feature = "aws-lc-rs")]
     use aws_lc_rs::hkdf;
-    #[cfg(feature = "ring")]
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     use ring::hkdf;
 
     fn token_round_trip(payload: TokenPayload) -> TokenPayload {

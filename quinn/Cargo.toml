@@ -88,23 +88,23 @@ workspace = true
 
 [[example]]
 name = "server"
-required-features = ["rustls", "ring"]
+required-features = ["rustls", "aws-lc-rs"]
 
 [[example]]
 name = "client"
-required-features = ["rustls", "ring"]
+required-features = ["rustls", "aws-lc-rs"]
 
 [[example]]
 name = "insecure_connection"
-required-features = ["rustls", "ring"]
+required-features = ["rustls", "aws-lc-rs"]
 
 [[example]]
 name = "single_socket"
-required-features = ["rustls", "ring"]
+required-features = ["rustls", "aws-lc-rs"]
 
 [[example]]
 name = "connection"
-required-features = ["rustls", "ring"]
+required-features = ["rustls", "aws-lc-rs"]
 
 [[test]]
 name = "post_quantum"
@@ -113,7 +113,7 @@ required-features = ["__rustls-post-quantum-test"]
 [[bench]]
 name = "bench"
 harness = false
-required-features = ["rustls", "ring"]
+required-features = ["rustls", "aws-lc-rs"]
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
