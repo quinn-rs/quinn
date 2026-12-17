@@ -167,6 +167,10 @@ impl crypto::ServerConfig for NoProtectionServerConfig {
 
         Box::new(NoProtectionSession::new(tls))
     }
+
+    fn supports_version(&self, version: u32) -> bool {
+        self.inner.supports_version(version)
+    }
 }
 
 // forward all calls to inner except those related to packet encryption/decryption

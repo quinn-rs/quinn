@@ -134,7 +134,7 @@ pub trait ServerConfig: Send + Sync {
 
     /// Generate the integrity tag for a retry packet
     ///
-    /// Never called if `initial_keys` rejected `version`.
+    /// Called only after `initial_keys` or `supports_version` accepted `version`.
     fn retry_tag(&self, version: u32, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16];
 
     /// Start a server session with this configuration
@@ -145,6 +145,12 @@ pub trait ServerConfig: Send + Sync {
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn Session>;
+
+    /// Whether this provider supports the QUIC `version`
+    ///
+    /// Lets a caller check the version without deriving Initial keys, so it should be cheap. Must
+    /// return true exactly when [`Self::initial_keys`] accepts `version`.
+    fn supports_version(&self, version: u32) -> bool;
 }
 
 /// Keys used to protect packet payloads
