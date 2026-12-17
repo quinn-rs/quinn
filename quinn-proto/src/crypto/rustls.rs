@@ -11,7 +11,7 @@ use rustls::{
     client::danger::ServerCertVerifier,
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version},
 };
 #[cfg(feature = "platform-verifier")]
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -106,8 +106,13 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, _space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+        let space = match space {
+            SpaceId::Initial => Space::Initial,
+            SpaceId::Handshake => Space::Handshake,
+            SpaceId::Data => Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),

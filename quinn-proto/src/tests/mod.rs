@@ -1463,6 +1463,47 @@ fn alpn_after_hello_retry() {
 }
 
 #[test]
+fn handshake_message_split_across_spaces() {
+    let _guard = subscribe();
+    let version = DEFAULT_SUPPORTED_VERSIONS[0];
+    let params = TransportParameters::default();
+    let mut client = crypto::ClientConfig::start_session(
+        Arc::new(client_crypto()),
+        version,
+        "localhost",
+        &params,
+    )
+    .unwrap();
+    let mut server =
+        crypto::ServerConfig::start_session(Arc::new(server_crypto()), version, &params);
+
+    let mut client_hello = Vec::new();
+    assert!(client.write_handshake(&mut client_hello).is_none());
+    server
+        .read_handshake(SpaceId::Initial, &client_hello)
+        .unwrap();
+    let (mut initial, mut handshake) = (Vec::new(), Vec::new());
+    assert!(server.write_handshake(&mut initial).is_some());
+    assert!(server.write_handshake(&mut handshake).is_some());
+
+    let mut finished = Vec::new();
+    client.read_handshake(SpaceId::Initial, &initial).unwrap();
+    assert!(client.write_handshake(&mut finished).is_some());
+    client
+        .read_handshake(SpaceId::Handshake, &handshake)
+        .unwrap();
+    assert!(client.write_handshake(&mut finished).is_some());
+
+    // The client's Finished starts in the Handshake space and continues in the Data space
+    let (head, tail) = finished.split_at(2);
+    server.read_handshake(SpaceId::Handshake, head).unwrap();
+    assert_matches!(
+        server.read_handshake(SpaceId::Data, tail),
+        Err(e) if e.code == TransportErrorCode::crypto(AlertDescription::UnexpectedMessage.into())
+    );
+}
+
+#[test]
 fn provider_without_initial_suite() {
     let _guard = subscribe();
     let mut provider = test_provider();
@@ -1485,6 +1526,8 @@ fn provider_without_initial_suite() {
     );
 }
 
+// aws-lc-rs does not build for wasm32-unknown-unknown, which leaves the deprecated ring provider
+#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(deprecated))]
 pub(crate) fn test_provider() -> CryptoProvider {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     use rustls::crypto::aws_lc_rs::default_provider;
