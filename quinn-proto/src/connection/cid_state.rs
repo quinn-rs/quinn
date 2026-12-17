@@ -157,7 +157,7 @@ impl CidState {
                 "RETIRE_CONNECTION_ID when CIDs aren't in use",
             ));
         }
-        if sequence > self.issued {
+        if sequence >= self.issued {
             debug!(
                 sequence,
                 "got RETIRE_CONNECTION_ID for unissued sequence number"
@@ -217,4 +217,34 @@ struct CidTimestamp {
     sequence: u64,
     /// Timestamp when cid needs to be retired
     timestamp: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConnectionId, ResetToken, TransportErrorCode};
+
+    #[test]
+    fn retire_unissued_cid() {
+        let now = Instant::now();
+        let mut state = CidState::new(8, None, now, 1);
+        assert_eq!(
+            state.on_cid_retirement(1, 2).unwrap_err().code,
+            TransportErrorCode::PROTOCOL_VIOLATION
+        );
+
+        state.new_cids(
+            &[IssuedCid {
+                sequence: 1,
+                id: ConnectionId::new(&[0xab; 8]),
+                reset_token: ResetToken::from([0xcd; crate::RESET_TOKEN_SIZE]),
+            }],
+            now,
+        );
+        assert!(state.on_cid_retirement(1, 2).unwrap());
+        assert_eq!(
+            state.on_cid_retirement(2, 2).unwrap_err().code,
+            TransportErrorCode::PROTOCOL_VIOLATION
+        );
+    }
 }
