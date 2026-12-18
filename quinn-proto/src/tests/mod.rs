@@ -1518,11 +1518,26 @@ fn provider_without_initial_suite() {
 
     assert_matches!(
         ServerConfig::with_single_cert(vec![cert], key.into(), provider.clone()),
-        Err(rustls::Error::Other(e)) if e.0.is::<crypto::rustls::NoInitialCipherSuite>()
+        Err(rustls::Error::General(e)) if e.contains("TLS13_AES_128_GCM_SHA256")
     );
     assert_matches!(
         ClientConfig::with_root_certificates(Arc::new(roots), provider),
-        Err(rustls::Error::Other(e)) if e.0.is::<crypto::rustls::NoInitialCipherSuite>()
+        Err(rustls::Error::General(e)) if e.contains("TLS13_AES_128_GCM_SHA256")
+    );
+}
+
+#[test]
+fn server_crypto_with_bounded_early_data() {
+    let _guard = subscribe();
+    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let mut crypto =
+        QuicServerConfig::inner(vec![cert], key.into(), Arc::new(test_provider())).unwrap();
+    crypto.max_early_data_size = 1;
+
+    assert_matches!(
+        QuicServerConfig::try_from(crypto).err(),
+        Some(rustls::Error::General(e)) if e.contains("max early data")
     );
 }
 

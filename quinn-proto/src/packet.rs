@@ -937,14 +937,17 @@ mod tests {
     #[test]
     fn header_encoding() {
         use crate::Side;
-        use crate::crypto::rustls::{initial_keys, initial_suite_from_provider};
+        use crate::crypto::rustls::initial_keys;
         use crate::tests::test_provider;
-        use rustls::quic::Version;
+        use rustls::{CipherSuite, quic::Version};
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
-        let provider = test_provider();
-
-        let suite = initial_suite_from_provider(&std::sync::Arc::new(provider)).unwrap();
+        let suite = test_provider()
+            .cipher_suites
+            .iter()
+            .find(|suite| suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)
+            .and_then(|suite| suite.tls13()?.quic_suite())
+            .unwrap();
         let client = initial_keys(Version::V1, dcid, Side::Client, &suite);
         let mut buf = Vec::new();
         let header = Header::Initial(InitialHeader {

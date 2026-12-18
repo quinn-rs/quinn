@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use ring::aead;
 pub use rustls::Error;
 use rustls::{
-    self, CipherSuite, HandshakeKind, NamedGroup, OtherError, ProtocolVersion,
+    self, CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion,
     client::danger::ServerCertVerifier,
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
@@ -322,7 +322,7 @@ impl QuicClientConfig {
             .with_no_client_auth();
 
         inner.enable_early_data = true;
-        Self::try_from(inner).map_err(|e| Error::Other(OtherError(Arc::new(e))))
+        Self::try_from(inner)
     }
 
     /// Initialize a sane QUIC-compatible TLS client configuration
@@ -334,7 +334,6 @@ impl QuicClientConfig {
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, Error> {
         Self::try_from(Self::inner(verifier, provider)?)
-            .map_err(|e| Error::Other(OtherError(Arc::new(e))))
     }
 
     /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
@@ -395,7 +394,7 @@ impl crypto::ClientConfig for QuicClientConfig {
 }
 
 impl TryFrom<rustls::ClientConfig> for QuicClientConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: rustls::ClientConfig) -> Result<Self, Self::Error> {
         Arc::new(inner).try_into()
@@ -403,12 +402,11 @@ impl TryFrom<rustls::ClientConfig> for QuicClientConfig {
 }
 
 impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: Arc<rustls::ClientConfig>) -> Result<Self, Self::Error> {
         Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
+            initial: inner.check_quic()?,
             inner,
         })
     }
@@ -444,7 +442,8 @@ impl std::error::Error for NoInitialCipherSuite {}
 /// [`rustls::ServerConfig`], in which case care should be taken around certain points:
 ///
 /// - If `max_early_data_size` is not set to `u32::MAX`, the server will not be able to accept
-///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`.
+///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`,
+///   and conversion fails for them.
 /// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
 ///
 /// [single]: crate::config::ServerConfig::with_single_cert()
@@ -460,7 +459,6 @@ impl QuicServerConfig {
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, Error> {
         Self::try_from(Self::inner(cert_chain, key, provider)?)
-            .map_err(|e| Error::Other(OtherError(Arc::new(e))))
     }
 
     /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
@@ -497,7 +495,7 @@ impl QuicServerConfig {
 }
 
 impl TryFrom<rustls::ServerConfig> for QuicServerConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: rustls::ServerConfig) -> Result<Self, Self::Error> {
         Arc::new(inner).try_into()
@@ -505,12 +503,11 @@ impl TryFrom<rustls::ServerConfig> for QuicServerConfig {
 }
 
 impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
-    type Error = NoInitialCipherSuite;
+    type Error = Error;
 
     fn try_from(inner: Arc<rustls::ServerConfig>) -> Result<Self, Self::Error> {
         Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
+            initial: inner.quic_initial_suite()?,
             inner,
         })
     }
@@ -569,17 +566,6 @@ impl crypto::ServerConfig for QuicServerConfig {
         result.copy_from_slice(tag.as_ref());
         result
     }
-}
-
-pub(crate) fn initial_suite_from_provider(provider: &Arc<CryptoProvider>) -> Option<Suite> {
-    provider
-        .cipher_suites
-        .iter()
-        .find_map(|cs| match (cs.suite(), cs.tls13()) {
-            (CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => Some(suite.quic_suite()),
-            _ => None,
-        })
-        .flatten()
 }
 
 fn to_vec(params: &TransportParameters) -> Vec<u8> {
