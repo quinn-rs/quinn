@@ -940,10 +940,19 @@ impl StreamsState {
         let receive_window = receive_window.into();
         let mut expanded = false;
         if receive_window > self.receive_window {
-            self.local_max_data = self
-                .local_max_data
-                .saturating_add(receive_window - self.receive_window);
-            expanded = true;
+            // Growth first pays off any debt from an earlier shrink, which
+            // could not take back credit that had already been granted.
+            // Only growth beyond the debt grants new credit.
+            let growth = receive_window - self.receive_window;
+            if growth > self.receive_window_shrink_debt {
+                self.local_max_data = self
+                    .local_max_data
+                    .saturating_add(growth - self.receive_window_shrink_debt);
+                self.receive_window_shrink_debt = 0;
+                expanded = true;
+            } else {
+                self.receive_window_shrink_debt -= growth;
+            }
         } else {
             let diff = self.receive_window - receive_window;
             self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
@@ -2280,6 +2289,29 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, 0);
         assert_eq!(server.local_max_data, expected_local_max_data);
         assert!(should_transmit.should_transmit());
+    }
+
+    #[test]
+    fn shrink_then_expand_receive_window() {
+        let mut server = make(Side::Server);
+        let initial_window = server.receive_window;
+        let initial_max_data = server.local_max_data;
+
+        // Shrinking and then growing back to the original window, with nothing
+        // read in between, must not grant any extra credit.
+        for _ in 0..3 {
+            assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+            assert!(!server.set_receive_window(initial_window.try_into().unwrap()));
+            assert_eq!(server.receive_window, initial_window);
+            assert_eq!(server.local_max_data, initial_max_data);
+            assert_eq!(server.receive_window_shrink_debt, 0);
+        }
+
+        // Growing past the original window only grants the amount beyond it.
+        assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+        assert!(server.set_receive_window((initial_window * 2).try_into().unwrap()));
+        assert_eq!(server.local_max_data, initial_max_data + initial_window);
+        assert_eq!(server.receive_window_shrink_debt, 0);
     }
 
     #[test]
