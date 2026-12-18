@@ -238,6 +238,11 @@ impl Assembler {
         self.buffered = 0;
         self.allocated = 0;
     }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
 }
 
 /// A chunk of data from the receive stream

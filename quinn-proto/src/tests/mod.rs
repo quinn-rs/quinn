@@ -28,7 +28,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
-    packet::{Header, InitialHeader, PacketNumber},
+    packet::{Header, InitialHeader, PacketNumber, SpaceId},
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
 };
@@ -3344,6 +3344,30 @@ fn handshake_packet_before_initial() {
     // the server did not have to retransmit it.
     assert!(!pair.client_conn_mut(client_ch).is_handshaking());
     assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
+#[test]
+fn unread_handshake_crypto_data_dropped_with_keys() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    // Past the end of the client's Finished, so the server can never read it
+    pair.client_conn_mut(client_ch).queue_crypto(
+        SpaceId::Handshake,
+        frame::Crypto {
+            offset: 1000,
+            data: Bytes::from_static(&[0; 100]),
+        },
+    );
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    pair.finish_connect(client_ch, server_ch);
+
+    assert!(
+        !pair
+            .server_conn_mut(server_ch)
+            .crypto_buffered(SpaceId::Handshake)
+    );
 }
 
 #[test]
