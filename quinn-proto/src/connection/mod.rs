@@ -1976,11 +1976,8 @@ impl Connection {
             return result;
         }
 
-        // Handshake data that was declared lost is not in flight, so its space has no probe
-        // timeout of its own. If only 1-RTT packets are in flight, which are skipped above, and
-        // they fill the congestion window, that data would never be sent again and the handshake
-        // would stall until the idle timeout. Arm a probe timeout for the earliest space that
-        // has data waiting instead.
+        // Lost handshake data no longer counts as in flight; it has no probe timer.
+        // If 1-RTT packets fill the congestion window, retransmission can stall indefinitely without that timer.
         for space in [SpaceId::Initial, SpaceId::Handshake] {
             let space_state = &self.spaces[space];
             if space_state.crypto.is_some() && !space_state.pending.is_empty(&self.streams) {
