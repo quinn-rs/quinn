@@ -55,7 +55,7 @@ impl Controller for NewReno {
 
         if self.window < self.ssthresh {
             // Slow start
-            self.window += bytes;
+            self.window = self.window.saturating_add(bytes);
 
             if self.window >= self.ssthresh {
                 // Exiting slow start
@@ -73,11 +73,11 @@ impl Controller for NewReno {
             // for every round trip.
             // This mechanism is called Appropriate Byte Counting in
             // https://tools.ietf.org/html/rfc3465
-            self.bytes_acked += bytes;
+            self.bytes_acked = self.bytes_acked.saturating_add(bytes);
 
             if self.bytes_acked >= self.window {
                 self.bytes_acked -= self.window;
-                self.window += self.current_mtu;
+                self.window = self.window.saturating_add(self.current_mtu);
             }
         }
     }
@@ -170,5 +170,34 @@ impl Default for NewRenoConfig {
 impl ControllerFactory for NewRenoConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(NewReno::new(self, now, current_mtu))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Duration;
+
+    use super::*;
+
+    #[test]
+    fn ack_accounting_does_not_overflow() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(10));
+        let mut controller = NewReno::new(Arc::new(NewRenoConfig::default()), start, 1200);
+
+        // Slow start with an extreme ACK byte count saturates instead of panicking.
+        let sent = start + Duration::from_nanos(1);
+        let ack_time = sent + Duration::from_millis(1);
+        controller.on_ack(ack_time, sent, u64::MAX, false, &rtt);
+        assert_eq!(controller.window(), u64::MAX);
+        assert_eq!(controller.bytes_acked, 0);
+
+        // In congestion avoidance at saturated window, bytes_acked accumulates first and then
+        // saturates before subtracting window, rather than wrapping in release builds.
+        controller.on_ack(ack_time, sent, 1200, false, &rtt);
+        assert_eq!(controller.bytes_acked, 1200);
+        controller.on_ack(ack_time, sent, u64::MAX, false, &rtt);
+        assert_eq!(controller.bytes_acked, 0);
+        assert_eq!(controller.window(), u64::MAX);
     }
 }
