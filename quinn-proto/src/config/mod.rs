@@ -378,9 +378,7 @@ impl ServerConfig {
     /// Create a server config with the given certificate chain to be presented to clients
     ///
     /// Uses a randomized handshake token key. Fails if `provider` lacks TLS 1.3 or the initial
-    /// cipher suite. The latter error is a [`NoInitialCipherSuite`] in [`rustls::Error::Other`].
-    ///
-    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
+    /// cipher suite.
     pub fn with_single_cert(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
@@ -626,10 +624,7 @@ impl ClientConfig {
 impl ClientConfig {
     /// Create a client configuration that trusts the platform's native roots
     ///
-    /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite. The latter error is a
-    /// [`NoInitialCipherSuite`] in [`rustls::Error::Other`].
-    ///
-    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
+    /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite.
     #[cfg(feature = "platform-verifier")]
     pub fn try_with_platform_verifier(
         provider: Arc<CryptoProvider>,
@@ -642,10 +637,8 @@ impl ClientConfig {
     /// Create a client configuration that trusts specified trust anchors
     ///
     /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite, or if `roots` is empty. The
-    /// last two errors are a [`NoInitialCipherSuite`] or a [`VerifierBuilderError`] in
-    /// [`rustls::Error::Other`].
+    /// last error is a [`VerifierBuilderError`] in [`rustls::Error::Other`].
     ///
-    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
     /// [`VerifierBuilderError`]: rustls::client::VerifierBuilderError
     pub fn with_root_certificates(
         roots: Arc<rustls::RootCertStore>,
