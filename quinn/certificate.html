@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3b19e202.js";
+            window.path_to_searchindex_js = "../searchindex-055e7f92.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-fe9b6941.js"></script>
@@ -192,8 +192,8 @@ rustls = "0.23"
 struct SkipServerVerification(Arc&lt;CryptoProvider&gt;);
 
 impl SkipServerVerification {
-    fn new() -&gt; Arc&lt;Self&gt; {
-        Arc::new(Self(Arc::new(rustls::crypto::ring::default_provider())))
+    fn new(provider: Arc&lt;CryptoProvider&gt;) -&gt; Arc&lt;Self&gt; {
+        Arc::new(Self(provider))
     }
 }
 
@@ -245,9 +245,12 @@ impl danger::ServerCertVerifier for SkipServerVerification {
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>fn configure_client() -&gt; Result&lt;ClientConfig, NoInitialCipherSuite&gt; {
-    let crypto = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(SkipServerVerification::new())
+        .with_custom_certificate_verifier(SkipServerVerification::new(provider))
         .with_no_client_auth();
 
     Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(
@@ -305,13 +308,14 @@ After configuring plug the configuration into the <code>Endpoint</code>.</p>
 <p><strong>Configure Server</strong></p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>    let server_config = quinn::ServerConfig::with_single_cert(certs, key);
+</span>    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = quinn::ServerConfig::with_single_cert(certs, key, provider.clone());
 <span class="boring">}</span></code></pre>
 <p>This is the only thing you need to do for your server to be secured.</p>
 <p><strong>Configure Client</strong></p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>    let client_config = ClientConfig::try_with_platform_verifier().unwrap();
+</span>    let client_config = ClientConfig::try_with_platform_verifier(provider).unwrap();
 <span class="boring">}</span></code></pre>
 <p>This is the only thing you need to do for your client to trust a server certificate signed by a conventional certificate authority.</p>
 <h3 id="custom-and-asynchronous-certificate-validation"><a class="header" href="#custom-and-asynchronous-certificate-validation">Custom and Asynchronous Certificate Validation</a></h3>

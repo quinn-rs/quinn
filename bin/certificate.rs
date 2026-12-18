@@ -17,15 +17,19 @@ use rustls::{
 fn main() {
     let (self_signed_certs, self_signed_key) = generate_self_signed_cert().unwrap();
     let (certs, key) = read_certs_from_file().unwrap();
-    let server_config = quinn::ServerConfig::with_single_cert(certs, key);
-    let client_config = ClientConfig::try_with_platform_verifier().unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = quinn::ServerConfig::with_single_cert(certs, key, provider.clone());
+    let client_config = ClientConfig::try_with_platform_verifier(provider).unwrap();
 }
 
 #[allow(dead_code)] // Included in `certificate.md`
 fn configure_client() -> Result<ClientConfig, NoInitialCipherSuite> {
-    let crypto = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(SkipServerVerification::new())
+        .with_custom_certificate_verifier(SkipServerVerification::new(provider))
         .with_no_client_auth();
 
     Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(
@@ -38,8 +42,8 @@ fn configure_client() -> Result<ClientConfig, NoInitialCipherSuite> {
 struct SkipServerVerification(Arc<CryptoProvider>);
 
 impl SkipServerVerification {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(Arc::new(rustls::crypto::ring::default_provider())))
+    fn new(provider: Arc<CryptoProvider>) -> Arc<Self> {
+        Arc::new(Self(provider))
     }
 }
 
