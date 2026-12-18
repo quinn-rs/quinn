@@ -1947,15 +1947,18 @@ impl Connection {
             return Some((now + duration, space));
         }
 
+        // A client is connected before its handshake is confirmed, and until then the server
+        // may be unable to read its 1-RTT packets (RFC 9002, section 6.2.1).
+        let confirmed = !self.is_handshaking() && self.spaces[SpaceId::Handshake].crypto.is_none();
         let mut result = None;
         for space in SpaceId::VALUES {
             if !self.spaces[space].has_in_flight() {
                 continue;
             }
             if space == SpaceId::Data {
-                // Skip ApplicationData until handshake completes.
-                if self.is_handshaking() {
-                    return result;
+                // Skip ApplicationData until the handshake is confirmed.
+                if !confirmed {
+                    break;
                 }
                 // Include max_ack_delay and backoff for ApplicationData.
                 duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
@@ -1969,7 +1972,20 @@ impl Connection {
                 result = Some((pto, space));
             }
         }
-        result
+        if result.is_some() || confirmed {
+            return result;
+        }
+
+        // Lost handshake data no longer counts as in flight; it has no probe timer.
+        // If 1-RTT packets fill the congestion window, retransmission can stall indefinitely without that timer.
+        for space in [SpaceId::Initial, SpaceId::Handshake] {
+            let space_state = &self.spaces[space];
+            if space_state.crypto.is_some() && !space_state.pending.is_empty(&self.streams) {
+                let since = space_state.time_of_last_ack_eliciting_packet.unwrap_or(now);
+                return Some((since + duration, space));
+            }
+        }
+        None
     }
 
     fn peer_completed_address_validation(&self) -> bool {
