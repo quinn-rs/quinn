@@ -1947,14 +1947,17 @@ impl Connection {
             return Some((now + duration, space));
         }
 
+        // A client is connected before its handshake is confirmed, and until then the server
+        // may be unable to read its 1-RTT packets (RFC 9002, section 6.2.1).
+        let confirmed = !self.is_handshaking() && self.spaces[SpaceId::Handshake].crypto.is_none();
         let mut result = None;
         for space in SpaceId::VALUES {
             if !self.spaces[space].has_in_flight() {
                 continue;
             }
             if space == SpaceId::Data {
-                // Skip ApplicationData until handshake completes.
-                if self.is_handshaking() {
+                // Skip ApplicationData until the handshake is confirmed.
+                if !confirmed {
                     break;
                 }
                 // Include max_ack_delay and backoff for ApplicationData.
@@ -1969,7 +1972,7 @@ impl Connection {
                 result = Some((pto, space));
             }
         }
-        if result.is_some() || !self.is_handshaking() {
+        if result.is_some() || confirmed {
             return result;
         }
 

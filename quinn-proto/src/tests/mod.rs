@@ -26,7 +26,7 @@ use super::*;
 use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
-    crypto::rustls::QuicServerConfig,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
     frame::FrameStruct,
     packet::{Header, InitialHeader, PacketNumber},
     shared::{ConnectionEventInner, DatagramConnectionEvent},
@@ -6126,4 +6126,112 @@ fn handshake_data_lost_behind_half_rtt_data_is_sent_again() {
             .lost_packets
             >= 1
     );
+}
+
+/// Handshake data of the client that loss detection declared lost must be sent again while the
+/// client is connected and its 1-RTT packets fill its congestion window. Here the client
+/// authenticates with a certificate chain that takes several Handshake packets, and writes as
+/// soon as it is connected. The server misses one of those packets, and cannot read the 1-RTT
+/// packets until it has it, so it never acknowledges them. A probe timeout of the Data space
+/// sends only more 1-RTT packets, which is why none may be armed before the handshake is
+/// confirmed.
+#[test]
+fn client_handshake_data_lost_behind_1rtt_data_is_sent_again() {
+    let _guard = subscribe();
+    // Which of the client's Handshake packets stalls the handshake when lost depends on how
+    // the flight falls into datagrams, so each datagram that starts with one is lost in turn.
+    let datagrams = client_handshake_with_lost_datagram(None);
+    // A packet is only declared lost once a later one is acknowledged.
+    assert!(
+        datagrams >= 2,
+        "the client's Handshake flight is too short to lose a packet from its middle"
+    );
+    for nth in 0..datagrams {
+        client_handshake_with_lost_datagram(Some(nth));
+    }
+}
+
+/// Runs a handshake in which the client authenticates, writes once it is connected, and loses
+/// the `nth` of its datagrams that start with a Handshake packet. Returns how many such
+/// datagrams it sent.
+fn client_handshake_with_lost_datagram(nth: Option<usize>) -> usize {
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let key = || PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into());
+    let provider = Arc::new(test_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let roots = Arc::new(roots);
+
+    // A longer certificate chain spreads the client's Handshake data over several packets, so
+    // one of them can be lost on its own.
+    let client_crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_client_auth_cert(vec![cert.clone(); 8], key())
+        .unwrap();
+    let client_config =
+        ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto).unwrap()));
+    let server_crypto = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(roots, provider)
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(vec![cert], key())
+        .unwrap();
+    let server_config =
+        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto).unwrap()));
+
+    let mut pair = Pair::new(Default::default(), server_config);
+    pair.latency = Duration::from_millis(10);
+    let start = pair.time;
+    let client_ch = pair.begin_connect(client_config);
+    let mut wrote = false;
+    let mut handshake_datagrams = 0;
+    loop {
+        pair.client.drive(pair.time, pair.server.addr);
+        if !wrote && !pair.client_conn_mut(client_ch).is_handshaking() {
+            // More than the client's congestion window holds.
+            const WRITTEN: usize = 40_000;
+            assert!(pair.client_conn_mut(client_ch).stats().path.cwnd < WRITTEN as u64);
+            let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+            pair.client_send(client_ch, s)
+                .write(&[0xAB; WRITTEN])
+                .unwrap();
+            pair.client.drive_outgoing(pair.time);
+            wrote = true;
+        }
+        let mut i = 0;
+        while i < pair.client.outbound.len() {
+            let first = pair.client.outbound[i].1[0];
+            if first & packet::LONG_HEADER_FORM != 0 && (first >> 4) & 0b11 == 0b10 {
+                handshake_datagrams += 1;
+                if Some(handshake_datagrams - 1) == nth {
+                    pair.client.outbound.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if let Some(server) = pair.server.connections.values().next()
+            && !server.is_handshaking()
+        {
+            break;
+        }
+        // Without Handshake data in a probe, the handshake only ends when the idle timeout
+        // closes the connection.
+        assert!(
+            pair.time - start < Duration::from_secs(2),
+            "the handshake stalled behind the client's 1-RTT data, Handshake datagram {nth:?} lost"
+        );
+        assert!(pair.step(), "the connection went idle during the handshake");
+    }
+    assert!(wrote);
+    if nth.is_some() {
+        assert!(pair.client_conn_mut(client_ch).stats().path.lost_packets >= 1);
+    }
+    handshake_datagrams
 }
