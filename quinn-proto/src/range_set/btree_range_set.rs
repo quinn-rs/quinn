@@ -178,6 +178,10 @@ impl RangeSet {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -191,8 +195,7 @@ impl RangeSet {
         self.0.last_key_value().map(|(_, &end)| end - 1)
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
