@@ -2100,7 +2100,7 @@ impl UdpSender for PanickingSender {
         mut self: Pin<&mut Self>,
         transmit: &udp::Transmit<'_>,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<udp::SendCount>> {
         let signal = self.panic_signal.lock().unwrap().take();
         if let Some(signal) = signal {
             signal.send(()).unwrap();
