@@ -625,6 +625,15 @@ pub(super) fn server_config() -> ServerConfig {
     config
 }
 
+/// A server that assumes a low-latency connection, so pacing doesn't spread out its first flight
+pub(super) fn server_config_with_low_initial_rtt() -> ServerConfig {
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
+    cfg.transport = Arc::new(transport);
+    cfg
+}
+
 pub(super) fn server_config_with_cert(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -679,6 +688,15 @@ pub(super) fn client_config_with_deterministic_pns() -> ClientConfig {
     let mut cfg = ClientConfig::new(Arc::new(client_crypto()));
     let mut transport = TransportConfig::default();
     transport.deterministic_packet_numbers(true);
+    cfg.transport = Arc::new(transport);
+    cfg
+}
+
+/// A client that assumes a low-latency connection, so pacing doesn't spread out its ClientHello
+pub(super) fn client_config_with_low_initial_rtt() -> ClientConfig {
+    let mut cfg = client_config();
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
     cfg.transport = Arc::new(transport);
     cfg
 }
