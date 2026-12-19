@@ -955,7 +955,7 @@ fn zero_rtt_happypath() {
 fn client_discards_0rtt_packets() {
     let _guard = subscribe();
     let mut pair = Pair::default();
-    let config = client_config();
+    let config = client_config_with_low_initial_rtt();
 
     // Establish normal connection
     let client_ch = pair.begin_connect(config.clone());
@@ -978,7 +978,7 @@ fn client_discards_0rtt_packets() {
     pair.client_send(client_ch, s).write(MSG).unwrap();
     pair.client.drive_outgoing(pair.time);
 
-    // Reflect the client's own 0-RTT packet, coalesced after the Initial in its first datagram,
+    // Reflect the client's own 0-RTT packet, coalesced after the last Initial of its ClientHello,
     // back to it. The client holds the keys to decrypt it, but RFC 9001 §5.6 requires it to
     // discard 0-RTT packets without attempting to.
     let decode = |data| {
@@ -990,7 +990,7 @@ fn client_discards_0rtt_packets() {
         )
         .unwrap()
     };
-    let (_, datagram) = pair.client.outbound.front().unwrap();
+    let (_, datagram) = pair.client.outbound.back().unwrap();
     let (initial, rest) = decode(BytesMut::from(&datagram[..]));
     assert!(initial.is_initial());
     let (first_decode, remaining) = decode(rest.unwrap());
@@ -1121,11 +1121,11 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     // caller sets the server limit to 4000 bytes
     // the client writes 8000 bytes
     const CLIENT_WRITES: usize = 8000;
-    // this gets split across 8 packets
-    // the first packet is stored in the Incoming
+    // this gets split across 8 packets, sent with the ClientHello
+    // the first datagram is stored in the Incoming
     // the next three are incoming-buffered, bringing the incoming buffer size to 3600 bytes
-    // the last four are dropped due to the buffering limit and must be retransmitted
-    const EXPECTED_DROPPED: u64 = 4;
+    // the rest are dropped due to the buffering limit and must be retransmitted
+    const BUFFERED: u64 = 4;
 
     let _guard = subscribe();
 
@@ -1163,6 +1163,8 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     pair.client_send(client_ch, s)
         .write(&vec![0; CLIENT_WRITES])
         .unwrap();
+    pair.drive_client();
+    let expected_dropped = pair.server.inbound.len() as u64 - BUFFERED;
     pair.drive();
     let incoming = pair.server.waiting_incoming.pop().unwrap();
     assert!(pair.server.waiting_incoming.is_empty());
@@ -1217,7 +1219,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     let _ = chunks.finalize();
     assert_eq!(
         pair.client_conn_mut(client_ch).stats().path.lost_packets,
-        EXPECTED_DROPPED
+        expected_dropped
     );
 }
 
@@ -1321,22 +1323,22 @@ fn max_incoming_counts_accepts_in_progress() {
     assert_eq!(pair.server.open_connections(), 1);
 }
 
-/// Verify that when the handshake fails (here via ALPN mismatch) after `start_accept` has
+/// Verify that when the handshake fails (here on the crypto buffer limit) after `start_accept` has
 /// reserved endpoint state, `finish_accept` releases the reserved CIDs and buffer, leaving no
 /// endpoint state behind.
 #[test]
 fn accepting_state_cleaned_up_on_handshake_failure() {
     let _guard = subscribe();
-    let mut server_config =
-        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec!["foo".into()])));
+    let mut transport = TransportConfig::default();
+    // Too small for the first packet of any ClientHello
+    transport.crypto_buffer_size(0);
+    let mut server_config = server_config();
+    server_config.transport_config(Arc::new(transport));
     server_config.max_incoming(1);
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
 
-    let _client_ch =
-        pair.begin_connect(ClientConfig::new(Arc::new(client_crypto_with_alpn(vec![
-            "bar".into(),
-        ]))));
+    let _client_ch = pair.begin_connect(client_config());
     pair.drive_client();
     pair.drive_server();
 
@@ -1348,11 +1350,11 @@ fn accepting_state_cleaned_up_on_handshake_failure() {
     pair.drive_server();
     assert!(pair.server.incoming_buffer_bytes() > 0);
 
-    // The TLS handshake runs in Accepting::accept and fails on the ALPN mismatch.
+    // The first packet is handled in Accepting::accept and fails on the crypto buffer limit.
     let cause = pair.server.finish_split_accept_error(accepting);
     assert_matches!(
         cause,
-        ConnectionError::TransportError(e) if e.code == TransportErrorCode::crypto(0x78)
+        ConnectionError::TransportError(e) if e.code == TransportErrorCode::CRYPTO_BUFFER_EXCEEDED
     );
 
     // The failed accept must leave no reserved endpoint state behind.
@@ -1461,6 +1463,47 @@ fn alpn_after_hello_retry() {
 }
 
 #[test]
+fn handshake_message_split_across_spaces() {
+    let _guard = subscribe();
+    let version = DEFAULT_SUPPORTED_VERSIONS[0];
+    let params = TransportParameters::default();
+    let mut client = crypto::ClientConfig::start_session(
+        Arc::new(client_crypto()),
+        version,
+        "localhost",
+        &params,
+    )
+    .unwrap();
+    let mut server =
+        crypto::ServerConfig::start_session(Arc::new(server_crypto()), version, &params);
+
+    let mut client_hello = Vec::new();
+    assert!(client.write_handshake(&mut client_hello).is_none());
+    server
+        .read_handshake(SpaceId::Initial, &client_hello)
+        .unwrap();
+    let (mut initial, mut handshake) = (Vec::new(), Vec::new());
+    assert!(server.write_handshake(&mut initial).is_some());
+    assert!(server.write_handshake(&mut handshake).is_some());
+
+    let mut finished = Vec::new();
+    client.read_handshake(SpaceId::Initial, &initial).unwrap();
+    assert!(client.write_handshake(&mut finished).is_some());
+    client
+        .read_handshake(SpaceId::Handshake, &handshake)
+        .unwrap();
+    assert!(client.write_handshake(&mut finished).is_some());
+
+    // The client's Finished starts in the Handshake space and continues in the Data space
+    let (head, tail) = finished.split_at(2);
+    server.read_handshake(SpaceId::Handshake, head).unwrap();
+    assert_matches!(
+        server.read_handshake(SpaceId::Data, tail),
+        Err(e) if e.code == TransportErrorCode::crypto(AlertDescription::UnexpectedMessage.into())
+    );
+}
+
+#[test]
 fn provider_without_initial_suite() {
     let _guard = subscribe();
     let mut provider = test_provider();
@@ -1483,6 +1526,8 @@ fn provider_without_initial_suite() {
     );
 }
 
+// aws-lc-rs does not build for wasm32-unknown-unknown, which leaves the deprecated ring provider
+#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(deprecated))]
 pub(crate) fn test_provider() -> CryptoProvider {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     use rustls::crypto::aws_lc_rs::default_provider;
@@ -2177,7 +2222,7 @@ fn instant_close_2() {
     let _guard = subscribe();
     let mut pair = Pair::default();
     info!("connecting");
-    let client_ch = pair.begin_connect(client_config());
+    let client_ch = pair.begin_connect(client_config_with_low_initial_rtt());
     // Unlike `instant_close`, the server sees a valid Initial packet first.
     pair.drive_client();
     pair.client
@@ -2907,7 +2952,7 @@ fn cid_exhaustion_partial_batch_cleans_up_connection() {
     let _guard = subscribe();
     // Reserve one CID for the handshake and one in the first batch.
     let mut pair = TestConnectionIdGenerator::new([0, 1]).pair(server_config());
-    pair.begin_connect(client_config());
+    pair.begin_connect(client_config_with_low_initial_rtt());
     pair.drive_client();
     pair.drive_server();
     let server_ch = pair.server.assert_accept();
@@ -3270,8 +3315,8 @@ fn finish_stream_flow_control_reordered() {
 #[test]
 fn handshake_1rtt_handling() {
     let _guard = subscribe();
-    let mut pair = Pair::default();
-    let client_ch = pair.begin_connect(client_config());
+    let mut pair = Pair::new(Default::default(), server_config_with_low_initial_rtt());
+    let client_ch = pair.begin_connect(client_config_with_low_initial_rtt());
     pair.drive_client();
     pair.drive_server();
     let server_ch = pair.server.assert_accept();
@@ -3919,17 +3964,19 @@ fn server_can_send_3_inital_packets() {
 
     let (cert, key) = big_cert_and_key();
     let mut server = server_config_with_cert(cert.clone(), key);
-    server.transport_config(transport);
-    let client = client_config_with_certs(vec![cert]);
+    server.transport_config(transport.clone());
+    let mut client = client_config_with_certs(vec![cert]);
+    client.transport_config(transport);
     let mut pair = Pair::new(Default::default(), server);
 
     let client_ch = pair.begin_connect(client);
-    // Client sends initial
+    // Client sends its ClientHello
     pair.drive_client();
+    let received = pair.server.inbound.len();
     // Server sends first flight, gets blocked on anti-amplification
     pair.drive_server();
-    // Server should have queued 3 packets at this time
-    assert_eq!(pair.client.inbound.len(), 3);
+    // Server should have queued 3 packets for each one it received at this time
+    assert_eq!(pair.client.inbound.len(), 3 * received);
 
     pair.drive();
     assert_matches!(
@@ -5162,13 +5209,14 @@ fn pad_initial_to_min_mtu() {
         let client_ch = pair.begin_connect(config);
         let expected_size = usize::from(min_mtu);
 
-        // Check the first Initial and two PTO retransmissions after dropping it.
+        // Check the first Initial and what the client sends after dropping it. A ClientHello
+        // that takes more than one datagram fills all but the last.
         for attempt in 0..3 {
             pair.client.drive(pair.time, pair.server.addr);
             assert!(!pair.client.outbound.is_empty());
             for (transmit, data) in &pair.client.outbound {
-                assert_eq!(transmit.size, expected_size);
-                assert_eq!(data.len(), expected_size);
+                assert!(transmit.size >= expected_size);
+                assert!(data.len() >= expected_size);
             }
             if attempt < 2 {
                 pair.client.outbound.clear();
@@ -5313,10 +5361,21 @@ fn pad_server_initial_to_min_mtu() {
         .initial_mtu(1452)
         .min_mtu(MIN_MTU)
         .mtu_discovery_config(None);
-    let mut config = server_config();
+    // A server limited to X25519 sends a short first datagram, a ServerHello or a
+    // HelloRetryRequest. A ServerHello with a post-quantum key share would fill the datagram
+    // and leave nothing to pad
+    let mut provider = test_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let crypto = QuicServerConfig::inner(vec![cert], key.into(), Arc::new(provider)).unwrap();
+    let mut config =
+        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap()));
     config.transport_config(Arc::new(transport));
     let mut pair = Pair::new(Default::default(), config);
-    let client_ch = pair.begin_connect(client_config());
+    let client_ch = pair.begin_connect(client_config_with_low_initial_rtt());
     pair.drive_client();
     pair.server.drive(pair.time, pair.client.addr);
     let (transmit, data) = pair.server.outbound.front().unwrap();
@@ -5341,7 +5400,7 @@ fn min_mtu_respects_peer_max_udp_payload_size() {
     endpoint_config.max_udp_payload_size(PEER_MAX).unwrap();
     let client = Endpoint::new(Arc::new(endpoint_config), None, true);
     let mut pair = Pair::new_from_endpoint(client, server);
-    let client_ch = pair.begin_connect(client_config());
+    let client_ch = pair.begin_connect(client_config_with_low_initial_rtt());
     pair.drive_client();
     pair.server.drive(pair.time, pair.client.addr);
     let (transmit, data) = pair.server.outbound.front().unwrap();
@@ -5704,8 +5763,8 @@ fn preferred_address() {
 fn handshake_sequence() {
     let _guard = subscribe();
 
-    let mut pair = Pair::default();
-    let ch = pair.begin_connect(client_config());
+    let mut pair = Pair::new(Default::default(), server_config_with_low_initial_rtt());
+    let ch = pair.begin_connect(client_config_with_low_initial_rtt());
 
     pair.step();
     assert_matches!(pair.client_conn_mut(ch).poll(), None);
@@ -5743,8 +5802,8 @@ fn handshake_confirmation_no_resumption_shortcut() {
     let _guard = subscribe();
 
     // Initial connection
-    let mut pair = Pair::default();
-    let config = client_config();
+    let mut pair = Pair::new(Default::default(), server_config_with_low_initial_rtt());
+    let config = client_config_with_low_initial_rtt();
     let (ch, _) = pair.connect_with(config.clone());
     pair.client
         .connections
@@ -6035,7 +6094,8 @@ fn stream_budget_signalled_when_transport_parameters_arrive() {
     assert_matches!(pair.server_streams(server_ch).open(Dir::Uni), None);
 
     pair.server.inbound.extend(rest);
-    pair.drive_server();
+    // The ClientHello may take more datagrams than the two sent so far
+    pair.drive();
     let mut available = false;
     while let Some(event) = pair.server_conn_mut(server_ch).poll() {
         available |= matches!(
