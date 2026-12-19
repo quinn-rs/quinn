@@ -118,6 +118,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --all-targets
       - run: cargo test --locked
+      - name: Test the smol runtime
+        if: ${{ matrix.rust == 'stable' }}
+        shell: bash
+        run: |
+          cargo test --locked -p quinn --no-default-features --features runtime-smol --lib runtime
+          cargo test --locked -p quinn --no-default-features --features runtime-smol,rustls,aws-lc-rs --test smol
       - run: cargo test --locked -p quinn-udp --features fast-apple-datapath
         if: ${{ runner.os == 'macOS' }}
       - run: cargo test --locked -- --ignored stress
