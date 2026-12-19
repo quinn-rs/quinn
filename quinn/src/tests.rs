@@ -496,20 +496,18 @@ fn localhost_socket() -> Box<dyn AsyncUdpSocket> {
 }
 
 fn blocking_server_pair(
-    server_alpn: &[u8],
-    client_alpn: &[u8],
+    server_transport: TransportConfig,
     server_socket: Box<dyn AsyncUdpSocket>,
     server_runtime: Arc<dyn crate::runtime::Runtime>,
 ) -> (Endpoint, Endpoint, Arc<HandshakeBlocker>) {
     let factory = EndpointFactory::new();
     let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
-    let mut server_crypto = rustls::ServerConfig::builder_with_provider(default_provider().into())
+    let server_crypto = rustls::ServerConfig::builder_with_provider(default_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![factory.cert.cert.der().clone()], key)
         .unwrap();
-    server_crypto.alpn_protocols = vec![server_alpn.to_vec()];
     let mut server_config = crate::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(server_crypto).unwrap(),
     ));
@@ -518,6 +516,7 @@ fn blocking_server_pair(
         inner: server_config.crypto.clone(),
         blocker: blocker.clone(),
     });
+    server_config.transport_config(Arc::new(server_transport));
 
     let server = Endpoint::new_with_abstract_socket(
         factory.endpoint_config.clone(),
@@ -530,12 +529,11 @@ fn blocking_server_pair(
     let mut roots = RootCertStore::empty();
     roots.add(factory.cert.cert.der().clone()).unwrap();
     let client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-    let mut client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
+    let client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    client_crypto.alpn_protocols = vec![client_alpn.to_vec()];
     client.set_default_client_config(ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(client_crypto).unwrap(),
     )));
@@ -570,31 +568,24 @@ struct BlockedHandshake {
     connect: tokio::task::JoinHandle<Result<crate::Connection, crate::ConnectionError>>,
 }
 
-fn blocked_handshake(server_alpn: &[u8], client_alpn: &[u8]) -> BlockedHandshake {
-    blocked_handshake_with_socket(server_alpn, client_alpn, localhost_socket())
+fn blocked_handshake(server_transport: TransportConfig) -> BlockedHandshake {
+    blocked_handshake_with_socket(server_transport, localhost_socket())
 }
 
 fn blocked_handshake_with_socket(
-    server_alpn: &[u8],
-    client_alpn: &[u8],
+    server_transport: TransportConfig,
     server_socket: Box<dyn AsyncUdpSocket>,
 ) -> BlockedHandshake {
-    blocked_handshake_with_runtime(
-        server_alpn,
-        client_alpn,
-        server_socket,
-        Arc::new(TokioRuntime),
-    )
+    blocked_handshake_with_runtime(server_transport, server_socket, Arc::new(TokioRuntime))
 }
 
 fn blocked_handshake_with_runtime(
-    server_alpn: &[u8],
-    client_alpn: &[u8],
+    server_transport: TransportConfig,
     server_socket: Box<dyn AsyncUdpSocket>,
     server_runtime: Arc<dyn crate::runtime::Runtime>,
 ) -> BlockedHandshake {
     let (client, server, blocker) =
-        blocking_server_pair(server_alpn, client_alpn, server_socket, server_runtime);
+        blocking_server_pair(server_transport, server_socket, server_runtime);
     let server_addr = server.local_addr().unwrap();
 
     let accept = tokio::spawn({
@@ -1318,7 +1309,7 @@ async fn split_accept_wait_idle_and_open_connections() {
         release_guard: _release_guard,
         accept,
         connect,
-    } = blocked_handshake(b"test", b"test");
+    } = blocked_handshake(TransportConfig::default());
 
     wait_for_blocked_handshake(blocker.clone()).await;
     assert_eq!(server.open_connections(), 0);
@@ -1341,6 +1332,9 @@ async fn split_accept_wait_idle_and_open_connections() {
 #[tokio::test]
 async fn split_accept_failure_wakes_idle_waiter() {
     let _guard = subscribe();
+    let mut server_transport = TransportConfig::default();
+    // Too small for the first packet of any ClientHello, so the handshake fails in `accept()`
+    server_transport.crypto_buffer_size(0);
     let BlockedHandshake {
         client,
         server,
@@ -1348,7 +1342,7 @@ async fn split_accept_failure_wakes_idle_waiter() {
         release_guard: _release_guard,
         accept,
         connect,
-    } = blocked_handshake(b"server", b"client");
+    } = blocked_handshake(server_transport);
 
     wait_for_blocked_handshake(blocker.clone()).await;
     assert_eq!(server.open_connections(), 0);
@@ -1367,7 +1361,7 @@ async fn split_accept_failure_wakes_idle_waiter() {
     assert!(matches!(
         error,
         crate::ConnectionError::TransportError(error)
-            if error.code == proto::TransportErrorCode::crypto(0x78)
+            if error.code == proto::TransportErrorCode::CRYPTO_BUFFER_EXCEEDED
     ));
     // Repolling wait_idle alone would hide a missing notification now that the endpoint is
     // idle. Verify that the waiter registered before the failure was actually woken.
@@ -1392,7 +1386,7 @@ async fn split_accept_close_during_pending_accept() {
         release_guard: _release_guard,
         accept,
         connect,
-    } = blocked_handshake(b"test", b"test");
+    } = blocked_handshake(TransportConfig::default());
 
     wait_for_blocked_handshake(blocker.clone()).await;
     server.close(0u32.into(), b"closing");
@@ -1441,7 +1435,7 @@ async fn split_accept_driver_lost_during_handshake() {
         release_guard: _release_guard,
         accept,
         connect,
-    } = blocked_handshake_with_socket(b"test", b"test", socket);
+    } = blocked_handshake_with_socket(TransportConfig::default(), socket);
 
     wait_for_blocked_handshake(blocker.clone()).await;
     // Fail the server socket, which ends the endpoint driver while the handshake is blocked.
@@ -1495,7 +1489,7 @@ async fn split_accept_driver_lost_before_connection_spawn() {
         release_guard: _release_guard,
         accept,
         connect,
-    } = blocked_handshake_with_runtime(b"test", b"test", socket, runtime.clone());
+    } = blocked_handshake_with_runtime(TransportConfig::default(), socket, runtime.clone());
 
     wait_for_blocked_handshake(blocker.clone()).await;
     failure.trigger();
