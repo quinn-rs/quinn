@@ -1356,7 +1356,9 @@ impl Connection {
     ///
     /// This can be useful for testing key updates, as they otherwise only happen infrequently.
     pub fn force_key_update(&mut self) {
-        if !self.state.is_established() {
+        // Handshake keys are discarded when the handshake is confirmed, which must happen before
+        // a key update (RFC 9001 §6.1)
+        if !self.state.is_established() || self.spaces[SpaceId::Handshake].crypto.is_some() {
             debug!("ignoring forced key update in illegal state");
             return;
         }
@@ -3854,6 +3856,11 @@ impl Connection {
         .ok()?;
 
         Some(packet.payload.to_vec())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_phase(&self) -> bool {
+        self.key_phase
     }
 
     /// The number of bytes of packets containing retransmittable frames that have not been
