@@ -2130,6 +2130,27 @@ fn key_update_reordered() {
 }
 
 #[test]
+fn key_update_waits_for_handshake_confirmation() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step());
+    }
+
+    // The client has completed the handshake, but has not processed HANDSHAKE_DONE yet
+    let key_phase = pair.client_conn_mut(client_ch).key_phase();
+    pair.client_conn_mut(client_ch).force_key_update();
+    assert_eq!(pair.client_conn_mut(client_ch).key_phase(), key_phase);
+
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    pair.finish_connect(client_ch, server_ch);
+    pair.client_conn_mut(client_ch).force_key_update();
+    assert_ne!(pair.client_conn_mut(client_ch).key_phase(), key_phase);
+}
+
+#[test]
 fn initial_retransmit() {
     let _guard = subscribe();
     let mut pair = Pair::default();
