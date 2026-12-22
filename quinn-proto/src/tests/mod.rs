@@ -587,6 +587,19 @@ fn stateless_reset_limit() {
 }
 
 #[test]
+fn export_keying_material_before_handshake() {
+    let mut pair = Pair::default();
+    let client = pair.begin_connect(client_config());
+
+    assert!(
+        pair.client_conn_mut(client)
+            .crypto_session()
+            .export_keying_material(&mut [0; 64], b"label", b"context")
+            .is_err()
+    );
+}
+
+#[test]
 fn export_keying_material() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -610,6 +623,28 @@ fn export_keying_material() {
         .unwrap();
 
     assert_eq!(&client_buf[..], &server_buf[..]);
+
+    let session = pair.client_conn_mut(client_ch).crypto_session();
+    let mut repeated = [0; 64];
+    session
+        .export_keying_material(&mut repeated, LABEL, CONTEXT)
+        .unwrap();
+    assert_eq!(client_buf, repeated);
+
+    session
+        .export_keying_material(&mut repeated, b"another_label", CONTEXT)
+        .unwrap();
+    assert_ne!(client_buf, repeated);
+
+    assert!(
+        session
+            .export_keying_material(&mut [], LABEL, CONTEXT)
+            .is_err()
+    );
+    session
+        .export_keying_material(&mut repeated, LABEL, CONTEXT)
+        .unwrap();
+    assert_eq!(client_buf, repeated);
 }
 
 #[test]
