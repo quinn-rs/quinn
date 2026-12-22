@@ -1229,6 +1229,88 @@ mod tests {
     }
 
     #[test]
+    fn send_window_follows_joined_copies() {
+        let mut server = make(Side::Server);
+        server.send_window = 64;
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_uni: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut write = |server: &mut StreamsState, data: &[u8]| {
+            SendStream {
+                id,
+                state: server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(data)
+            .unwrap()
+        };
+        for _ in 0..3 {
+            write(&mut server, b"ab");
+        }
+        server.received_ack_of(frame::StreamMeta {
+            id,
+            offsets: 0..4,
+            fin: false,
+        });
+        assert_eq!(server.write_limit(), 64 - 6);
+        // Extending the first segment in place keeps its acknowledged prefix
+        write(&mut server, b"cd");
+        assert_eq!(server.write_limit(), 64 - 8);
+        // Copying it into a larger buffer releases the prefix
+        write(&mut server, b"ef");
+        assert_eq!(server.write_limit(), 64 - 6);
+        server.received_ack_of(frame::StreamMeta {
+            id,
+            offsets: 4..10,
+            fin: false,
+        });
+        assert_eq!(server.write_limit(), 64);
+    }
+
+    #[test]
+    fn write_chunks_keeps_small_chunks() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_uni: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let chunks = [Bytes::from_static(b"head"), Bytes::from(vec![7; 4])];
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.write_chunks(&mut [chunks[0].clone()]).unwrap();
+        stream.write(b"copy").unwrap();
+        stream.write_chunks(&mut [chunks[1].clone()]).unwrap();
+
+        let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
+        assert_eq!(send.pending.get(0..12).as_ptr(), chunks[0].as_ptr());
+        assert_eq!(send.pending.get(8..12).as_ptr(), chunks[1].as_ptr());
+    }
+
+    #[test]
     fn trivial_flow_control() {
         let mut client = StreamsState::new(
             Side::Client,

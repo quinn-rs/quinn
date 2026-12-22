@@ -1,6 +1,9 @@
-use std::{collections::VecDeque, ops::Range};
+use std::{
+    collections::VecDeque,
+    ops::{Deref, Range},
+};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 
 use crate::{VarInt, range_set::RangeSet};
 
@@ -8,7 +11,7 @@ use crate::{VarInt, range_set::RangeSet};
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
     /// Data queued by the application but not yet acknowledged. May or may not have been sent.
-    unacked_segments: VecDeque<Bytes>,
+    unacked_segments: VecDeque<Segment>,
     /// Total size of `unacked_segments`
     unacked_len: usize,
     /// Acknowledged bytes removed from the first segment's view but still held by its allocation
@@ -42,7 +45,39 @@ impl SendBuffer {
     pub(super) fn write(&mut self, data: Bytes) {
         self.unacked_len += data.len();
         self.offset += data.len() as u64;
-        self.unacked_segments.push_back(data);
+        self.unacked_segments.push_back(Segment::Shared(data));
+    }
+
+    /// Append a copy of application data to the end of the stream
+    ///
+    /// The copy goes onto the end of the last segment if that holds earlier copies and the two fit
+    /// in `MAX_JOINED_LEN`, so small writes do not each retain a segment and an allocation.
+    pub(super) fn write_slice(&mut self, data: &[u8]) {
+        self.unacked_len += data.len();
+        self.offset += data.len() as u64;
+
+        let front = self.unacked_segments.len() == 1;
+        if let Some(Segment::Owned(back)) = self.unacked_segments.back_mut()
+            && back.len() + data.len() <= MAX_JOINED_LEN
+        {
+            if back.capacity() - back.len() < data.len() {
+                let capacity = (2 * back.len()).clamp(back.len() + data.len(), MAX_JOINED_LEN);
+                let mut joined = BytesMut::with_capacity(capacity);
+                joined.extend_from_slice(back);
+                **back = joined;
+                if front {
+                    // The acknowledged prefix was released with the old buffer
+                    self.front_trimmed = 0;
+                }
+            }
+            back.extend_from_slice(data);
+        } else if data.len() >= MAX_JOINED_LEN {
+            self.unacked_segments
+                .push_back(Segment::Shared(Bytes::copy_from_slice(data)));
+        } else {
+            self.unacked_segments
+                .push_back(Segment::Owned(Box::new(data.into())));
+        }
     }
 
     /// Discard a range of acknowledged stream data
@@ -245,6 +280,43 @@ struct Cursor {
     offset: u64,
 }
 
+/// Contiguous data in `SendBuffer::unacked_segments`
+#[derive(Debug)]
+enum Segment {
+    /// Copied writes, in a buffer of our own that later small copies can extend
+    ///
+    /// Boxed so that a segment takes no more room than `Bytes`.
+    Owned(Box<BytesMut>),
+    /// One write: the application's `Bytes`, or a copy too large to join
+    Shared(Bytes),
+}
+
+impl Segment {
+    fn advance(&mut self, cnt: usize) {
+        match self {
+            Self::Owned(data) => data.advance(cnt),
+            Self::Shared(data) => data.advance(cnt),
+        }
+    }
+}
+
+impl Deref for Segment {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
+/// Largest segment that `SendBuffer::write_slice` builds by joining writes
+///
+/// A stream written only through `write_slice` retains at most
+/// `2 * unacked_len / MAX_JOINED_LEN + 2` segments.
+const MAX_JOINED_LEN: usize = 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +489,116 @@ mod tests {
         assert_eq!(buf.get(10..12), b"kl");
         buf.ack(10..11);
         assert_eq!(buf.get(11..12), b"l");
+    }
+
+    #[test]
+    fn small_copies_are_joined() {
+        let mut buf = SendBuffer::new();
+        let lens = [1, 3, 16, 64, 256, MAX_JOINED_LEN - 1, MAX_JOINED_LEN + 1];
+        let data: Vec<u8> = (0..40 * lens.iter().sum::<usize>())
+            .map(|n| (n * 7 % 251) as u8)
+            .collect();
+        let mut written = 0;
+        for len in lens.into_iter().cycle().take(40 * lens.len()) {
+            buf.write_slice(&data[written..written + len]);
+            written += len;
+        }
+        assert_eq!(aggregate_unacked(&buf), data);
+        let segments = buf.unacked_segments.len();
+        assert!(
+            segments <= 2 * data.len() / MAX_JOINED_LEN + 2,
+            "{segments} segments"
+        );
+        for segment in &buf.unacked_segments {
+            match segment {
+                Segment::Owned(joined) => assert!(joined.capacity() <= 2 * joined.len()),
+                Segment::Shared(copy) => assert!(copy.len() >= MAX_JOINED_LEN),
+            }
+        }
+        assert_eq!(buf.buffered(), data.len() as u64);
+    }
+
+    #[test]
+    fn join_boundary() {
+        let mut buf = SendBuffer::new();
+        buf.write_slice(&[1; MAX_JOINED_LEN - 1]);
+        buf.write_slice(&[2]);
+        buf.write_slice(&[3; MAX_JOINED_LEN]);
+        assert_eq!(buf.unacked_segments.len(), 2);
+        assert!(matches!(buf.unacked_segments[0], Segment::Owned(_)));
+        assert!(matches!(buf.unacked_segments[1], Segment::Shared(_)));
+    }
+
+    #[test]
+    fn segment_is_no_larger_than_bytes() {
+        assert_eq!(size_of::<Segment>(), size_of::<Bytes>());
+    }
+
+    #[test]
+    fn join_onto_trimmed_front() {
+        let mut buf = SendBuffer::new();
+        for _ in 0..3 {
+            buf.write_slice(b"ab");
+        }
+        assert_eq!(buf.poll_transmit(64), (0..6, true));
+        buf.ack(0..4);
+        assert_eq!(buf.buffered(), 6);
+
+        // Extending in place keeps the acknowledged prefix allocated
+        buf.write_slice(b"cd");
+        assert_eq!(buf.buffered(), 8);
+        // Copying into a larger buffer releases it
+        buf.write_slice(b"ef");
+        assert_eq!(buf.buffered(), 6);
+        assert_eq!(buf.unacked_segments.len(), 1);
+        assert_eq!(aggregate_unacked(&buf), b"abcdef");
+    }
+
+    #[test]
+    fn join_after_send_ack_and_loss() {
+        let mut buf = SendBuffer::new();
+        let data: Vec<u8> = (0..64u8).collect();
+        let read = |buf: &mut SendBuffer, range: Range<u64>| {
+            let mut start = range.start;
+            let mut out = Vec::new();
+            while start < range.end {
+                let piece = buf.get(start..range.end).to_vec();
+                assert!(!piece.is_empty(), "nothing at {start}");
+                start += piece.len() as u64;
+                out.extend_from_slice(&piece);
+            }
+            out
+        };
+        for piece in data[..16].chunks(4) {
+            buf.write_slice(piece);
+        }
+        assert_eq!(buf.poll_transmit(16 + 8), (0..16, true));
+        // Part of the segment is lost, a later part acknowledged out of order
+        buf.retransmit(4..8);
+        buf.ack(8..12);
+        for piece in data[16..32].chunks(4) {
+            buf.write_slice(piece);
+        }
+        assert_eq!(buf.unacked_segments.len(), 1);
+        assert_eq!(read(&mut buf, 0..32), &data[..32]);
+        assert_eq!(buf.poll_transmit(64), (4..8, true));
+        assert_eq!(buf.get(4..8), &data[4..8]);
+        assert_eq!(buf.poll_transmit(64), (16..32, true));
+        assert_eq!(buf.get(16..32), &data[16..32]);
+
+        buf.ack(0..6);
+        assert_eq!(buf.buffered(), 32);
+        buf.write_slice(&data[32..64]);
+        assert_eq!(buf.unacked_segments.len(), 1);
+        assert_eq!(buf.buffered(), 58);
+        assert_eq!(read(&mut buf, 6..64), &data[6..64]);
+        assert_eq!(buf.poll_transmit(64), (32..64, true));
+
+        buf.ack(6..8);
+        buf.ack(12..40);
+        assert_eq!(aggregate_unacked(&buf), &data[40..]);
+        assert_eq!(read(&mut buf, 40..64), &data[40..]);
+        assert_eq!(buf.buffered(), 58);
     }
 
     #[test]
