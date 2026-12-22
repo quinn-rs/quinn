@@ -576,8 +576,8 @@ impl State {
     fn drive_recv(&mut self, cx: &mut Context<'_>) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
+        let mut previous_progress = PollProgress::default();
         if let Some(socket) = &mut self.prev_socket {
-            // We don't care about the `PollProgress` from old sockets.
             let poll_res = self.recv_state.poll_socket(
                 cx,
                 &mut self.inner,
@@ -585,8 +585,9 @@ impl State {
                 &mut self.sender,
                 &*self.runtime,
             );
-            if poll_res.is_err() {
-                self.prev_socket = None;
+            match poll_res {
+                Ok(progress) => previous_progress = progress,
+                Err(_) => self.prev_socket = None,
             }
         };
         let poll_res = self.recv_state.poll_socket(
@@ -603,7 +604,7 @@ impl State {
             // one anymore. TODO: Account for multiple outgoing connections.
             self.prev_socket = None;
         }
-        Ok(poll_res.keep_going)
+        Ok(previous_progress.keep_going || poll_res.keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context<'_>, shared: &Shared) -> bool {
