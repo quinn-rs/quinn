@@ -385,7 +385,7 @@ impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
 /// A QUIC-compatible TLS server configuration
 ///
 /// Quinn implicitly constructs a `QuicServerConfig` with reasonable defaults within
-/// [`ServerConfig::with_single_cert()`][single]. Alternatively, `QuicServerConfig`'s [`TryFrom`]
+/// `ServerConfig::with_single_cert()`. Alternatively, `QuicServerConfig`'s [`TryFrom`]
 /// implementation can be used to wrap around a custom [`rustls::ServerConfig`], in which case care
 /// should be taken around certain points:
 ///
@@ -395,13 +395,12 @@ impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
 /// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
 /// - Its [`CryptoProvider`] must include [`CipherSuite::TLS13_AES_128_GCM_SHA256`], which protects
 ///   Initial packets.
-///
-/// [single]: crate::config::ServerConfig::with_single_cert()
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
     initial: Suite,
 }
 
+#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl QuicServerConfig {
     pub(crate) fn new(
         cert_chain: Vec<CertificateDer<'static>>,

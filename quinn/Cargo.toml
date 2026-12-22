@@ -25,8 +25,8 @@ bloom = ["proto/bloom"]
 lock_tracking = []
 # Provides `ClientConfig::try_with_platform_verifier()` convenience method
 platform-verifier = ["proto/platform-verifier"]
-# Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
-# `CryptoProvider`
+# Enable rustls with an application-supplied `CryptoProvider`.
+# The default token keys still require `aws-lc-rs` or `ring`.
 rustls = ["dep:rustls", "proto/rustls"]
 # Use `ring` for Quinn's own cryptography; this does not select the rustls `CryptoProvider`.
 # Outside wasm*-unknown-unknown targets, this enables `Endpoint::client` and `Endpoint::server` conveniences.

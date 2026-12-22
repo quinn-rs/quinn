@@ -18,8 +18,8 @@ aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm
 aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["dep:fastbloom"]
-# Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
-# `CryptoProvider`
+# Enable rustls with an application-supplied `CryptoProvider`.
+# The default token keys still require `aws-lc-rs` or `ring`.
 rustls = ["dep:rustls"]
 ring = ["dep:ring"]
 # Provides `ClientConfig::try_with_platform_verifier()` convenience method

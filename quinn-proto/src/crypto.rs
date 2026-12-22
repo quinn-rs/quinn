@@ -12,10 +12,7 @@ use std::{any::Any, str, sync::Arc};
 
 use bytes::BytesMut;
 // The verifier can be enabled without the rustls integration.
-#[cfg(all(
-    feature = "platform-verifier",
-    not(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))
-))]
+#[cfg(all(feature = "platform-verifier", not(feature = "rustls")))]
 use rustls_platform_verifier as _;
 
 use crate::{
@@ -27,7 +24,7 @@ use crate::{
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub(crate) mod ring_like;
 /// TLS interface based on rustls
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+#[cfg(feature = "rustls")]
 pub mod rustls;
 
 /// A cryptographic session (commonly TLS)

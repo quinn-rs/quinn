@@ -6,13 +6,9 @@ use std::{
 };
 
 #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::client::WebPkiServerVerifier;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::crypto::CryptoProvider;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::error::OtherError;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+#[cfg(feature = "rustls")]
+use rustls::{client::WebPkiServerVerifier, crypto::CryptoProvider, error::OtherError};
 use thiserror::Error;
 
 #[cfg(feature = "bloom")]
@@ -620,7 +616,7 @@ impl ClientConfig {
     }
 }
 
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+#[cfg(feature = "rustls")]
 impl ClientConfig {
     /// Create a client configuration that trusts the platform's native roots
     ///
