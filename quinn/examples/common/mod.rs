@@ -1,4 +1,4 @@
-#![cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+#![cfg(feature = "rustls")]
 //! Commonly used code in most examples.
 
 use quinn::{ClientConfig, Endpoint, ServerConfig};
@@ -53,7 +53,7 @@ fn configure_client(
 
     Ok(ClientConfig::with_root_certificates(
         Arc::new(certs),
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        crypto_provider(),
     )?)
 }
 
@@ -64,11 +64,8 @@ fn configure_server()
     let cert_der = CertificateDer::from(cert.cert);
     let priv_key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 
-    let mut server_config = ServerConfig::with_single_cert(
-        vec![cert_der.clone()],
-        priv_key.into(),
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-    )?;
+    let mut server_config =
+        ServerConfig::with_single_cert(vec![cert_der.clone()], priv_key.into(), crypto_provider())?;
     let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(0_u8.into());
 
@@ -77,3 +74,7 @@ fn configure_server()
 
 #[allow(unused)]
 pub(crate) const ALPN_QUIC_HTTP: &[&[u8]] = &[b"hq-29"];
+
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)
+}

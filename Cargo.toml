@@ -35,8 +35,10 @@ rand = "0.10.1"
 rcgen = "0.14"
 ring = "0.17"
 rustc-hash = "2"
-rustls = { version = "0.23.11", default-features = false, features = ["std"] }
-rustls-platform-verifier = "0.7"
+rustls = { version = "0.24.0-dev.4", git = "https://github.com/rustls/rustls.git", branch = "main", default-features = false, features = ["std", "webpki"] }
+rustls-aws-lc-rs = { version = "0.24.0-dev.4", git = "https://github.com/rustls/rustls.git", branch = "main", default-features = false, features = ["aws-lc-sys", "std"] }
+rustls-platform-verifier = { version = "0.8.0", git = "https://github.com/iadev09/rustls-platform-verifier.git", rev = "24a266c125392a3da37d4c753e2014241f53fbdc", default-features = false }
+rustls-util = { version = "0.24.0-dev.4", git = "https://github.com/rustls/rustls.git", branch = "main" }
 rustls-pki-types = "1.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
@@ -53,6 +55,10 @@ wasm-bindgen-test = { version = "0.3.45" }
 web-time = "1"
 windows-sys = { version = ">=0.52, <0.102", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
 cfg_aliases = "0.2"
+
+# Use the same rustls for the last standalone ring provider in the Wasm tests.
+[patch.crates-io]
+rustls = { git = "https://github.com/rustls/rustls.git", branch = "main" }
 
 [profile.bench]
 debug = true
