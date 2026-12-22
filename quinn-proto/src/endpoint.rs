@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map},
+    collections::HashMap,
     convert::TryFrom,
     fmt, mem,
     net::{IpAddr, SocketAddr},
@@ -418,6 +418,15 @@ impl Endpoint {
 
     /// Generate and reserve a local connection ID
     fn new_cid(&mut self, route_to: RouteDatagramTo) -> Option<ConnectionId> {
+        let cid = self.generate_cid()?;
+        if !cid.is_empty() {
+            self.index.connection_ids.insert(cid, route_to);
+        }
+        Some(cid)
+    }
+
+    /// Generate a local connection ID that is not already in use
+    fn generate_cid(&mut self) -> Option<ConnectionId> {
         // A generator's output space can be much smaller than its CID length implies.
         const MAX_CID_ATTEMPTS: usize = 64;
         for _ in 0..MAX_CID_ATTEMPTS {
@@ -427,8 +436,9 @@ impl Endpoint {
                 debug_assert_eq!(self.local_cid_generator.cid_len(), 0);
                 return Some(cid);
             }
-            if let hash_map::Entry::Vacant(e) = self.index.connection_ids.entry(cid) {
-                e.insert(route_to);
+            if !self.index.connection_ids.contains_key(&cid)
+                && !self.index.connection_ids_initial.contains_key(&cid)
+            {
                 return Some(cid);
             }
         }
@@ -857,19 +867,17 @@ impl Endpoint {
             return Err(RetryError(Box::new(incoming)));
         }
 
+        // The peer will use this as the DCID of its following Initials, so it must not
+        // collide with an ID already routing to a live connection.
+        let Some(loc_cid) = self.generate_cid() else {
+            return Ok(self.refuse(incoming, buf));
+        };
+
         let server_config = self.incoming_buffers[incoming.incoming_idx]
             .server_config
             .clone();
         self.remove_incoming_state(&incoming);
         incoming.improper_drop_warner.dismiss();
-
-        // First Initial
-        // The peer will use this as the DCID of its following Initials. Initial DCIDs are
-        // looked up separately from Handshake/Data DCIDs, so there is no risk of collision
-        // with established connections. In the unlikely event that a collision occurs
-        // between two connections in the initial phase, both will fail fast and may be
-        // retried by the application layer.
-        let loc_cid = self.local_cid_generator.generate_cid();
 
         let payload = TokenPayload::Retry {
             address: incoming.addresses.remote,
