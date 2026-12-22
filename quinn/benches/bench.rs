@@ -82,7 +82,7 @@ impl Context {
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
         let cert = CertificateDer::from(cert.cert);
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
         let mut server_config =
             quinn::ServerConfig::with_single_cert(vec![cert.clone()], key.into(), provider.clone())
                 .unwrap();

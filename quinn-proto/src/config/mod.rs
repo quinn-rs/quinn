@@ -6,13 +6,9 @@ use std::{
 };
 
 #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::OtherError;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::client::WebPkiServerVerifier;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::crypto::CryptoProvider;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+#[cfg(feature = "rustls")]
+use rustls::{client::WebPkiServerVerifier, crypto::CryptoProvider, error::OtherError};
 use thiserror::Error;
 
 #[cfg(feature = "bloom")]
@@ -378,9 +374,7 @@ impl ServerConfig {
     /// Create a server config with the given certificate chain to be presented to clients
     ///
     /// Uses a randomized handshake token key. Fails if `provider` lacks TLS 1.3 or the initial
-    /// cipher suite. The latter error is a [`NoInitialCipherSuite`] in [`rustls::Error::Other`].
-    ///
-    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
+    /// cipher suite.
     pub fn with_single_cert(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
@@ -622,14 +616,11 @@ impl ClientConfig {
     }
 }
 
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+#[cfg(feature = "rustls")]
 impl ClientConfig {
     /// Create a client configuration that trusts the platform's native roots
     ///
-    /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite. The latter error is a
-    /// [`NoInitialCipherSuite`] in [`rustls::Error::Other`].
-    ///
-    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
+    /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite.
     #[cfg(feature = "platform-verifier")]
     pub fn try_with_platform_verifier(
         provider: Arc<CryptoProvider>,
@@ -642,19 +633,19 @@ impl ClientConfig {
     /// Create a client configuration that trusts specified trust anchors
     ///
     /// Fails if `provider` lacks TLS 1.3 or the initial cipher suite, or if `roots` is empty. The
-    /// last two errors are a [`NoInitialCipherSuite`] or a [`VerifierBuilderError`] in
-    /// [`rustls::Error::Other`].
+    /// last error is a [`VerifierBuilderError`] in [`rustls::Error::Other`].
     ///
-    /// [`NoInitialCipherSuite`]: crypto::rustls::NoInitialCipherSuite
     /// [`VerifierBuilderError`]: rustls::client::VerifierBuilderError
     pub fn with_root_certificates(
         roots: Arc<rustls::RootCertStore>,
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, rustls::Error> {
         Ok(Self::new(Arc::new(crypto::rustls::QuicClientConfig::new(
-            WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
-                .build()
-                .map_err(|e| OtherError(Arc::new(e)))?,
+            Arc::new(
+                WebPkiServerVerifier::builder(roots, &provider)
+                    .build()
+                    .map_err(OtherError::new)?,
+            ),
             provider,
         )?)))
     }
