@@ -465,34 +465,17 @@ impl EndpointInner {
         incoming: proto::Incoming,
         server_config: Option<Arc<ServerConfig>>,
     ) -> Result<Connecting, ConnectionError> {
+        let accepting = self
+            .state
+            .lock()
+            .unwrap()
+            .start_accept(incoming, server_config)?;
+        // TLS setup and first-packet processing run outside the endpoint lock.
+        self.finish_accept(accepting.accept())
+    }
+
+    fn finish_accept(&self, accepted: proto::Accepted) -> Result<Connecting, ConnectionError> {
         let mut response_buffer = Vec::new();
-
-        // Phase 1: reserve endpoint state for the connection under the lock.
-        let accepting = {
-            let mut state = self.state.lock().unwrap();
-            let now = state.runtime.now();
-            match state
-                .inner
-                .start_accept(incoming, now, &mut response_buffer, server_config)
-            {
-                Ok(accepting) => {
-                    state.pending_accepts += 1;
-                    accepting
-                }
-                Err(error) => {
-                    if let Some(transmit) = error.response {
-                        respond(transmit, &response_buffer, &mut state.sender);
-                    }
-                    return Err(error.cause);
-                }
-            }
-        };
-
-        // Phase 2: TLS session setup, connection construction, and first-packet handling,
-        // without holding the lock.
-        let accepted = accepting.accept();
-
-        // Phase 3: register the connection, or release the reservation, under the lock.
         let mut state = self.state.lock().unwrap();
         state.pending_accepts -= 1;
         let result = match state.inner.finish_accept(accepted, &mut response_buffer) {
@@ -573,6 +556,30 @@ pub(crate) struct Shared {
 }
 
 impl State {
+    fn start_accept(
+        &mut self,
+        incoming: proto::Incoming,
+        server_config: Option<Arc<ServerConfig>>,
+    ) -> Result<proto::Accepting, ConnectionError> {
+        let now = self.runtime.now();
+        let mut response_buffer = Vec::new();
+        match self
+            .inner
+            .start_accept(incoming, now, &mut response_buffer, server_config)
+        {
+            Ok(accepting) => {
+                self.pending_accepts += 1;
+                Ok(accepting)
+            }
+            Err(error) => {
+                if let Some(transmit) = error.response {
+                    respond(transmit, &response_buffer, &mut self.sender);
+                }
+                Err(error.cause)
+            }
+        }
+    }
+
     fn drive_recv(&mut self, cx: &mut Context<'_>) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
