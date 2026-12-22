@@ -184,6 +184,9 @@ impl Assembler {
                 bytes.advance((duplicate.end - offset) as usize);
                 offset = duplicate.end;
             }
+            if recvd.len() > MAX_CHUNKS {
+                return Err(TooManyChunks);
+            }
         } else if offset < self.bytes_read {
             if (offset + bytes.len() as u64) <= self.bytes_read {
                 return Ok(());
@@ -237,6 +240,9 @@ impl Assembler {
         self.data.clear();
         self.buffered = 0;
         self.allocated = 0;
+        if let State::Unordered { recvd } = &mut self.state {
+            recvd.clear();
+        }
     }
 }
 
@@ -380,9 +386,11 @@ fn insert_ordered(data: &mut VecDeque<Buffer>, buffer: Buffer) {
 
 /// Bound on the number of distinct spans kept for a stream
 ///
-/// Independent of how much memory those spans over-allocate. A frame is rejected only
-/// if compaction cannot get the count back down to this.
-const MAX_CHUNKS: usize = 1024;
+/// Independent of how much memory those spans over-allocate. In ordered mode, a frame is
+/// rejected only if compaction cannot get the buffered chunk count back down to this. In
+/// unordered mode, the received-offset `RangeSet` is also bounded to this many distinct
+/// spans so drained non-adjacent frames cannot accumulate unbounded history.
+pub(super) const MAX_CHUNKS: usize = 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -951,6 +959,66 @@ mod test {
             got.extend_from_slice(&chunk.bytes);
         }
         assert_eq!(&got[..], b"abcdefghij");
+    }
+
+    #[test]
+    fn unordered_recvd_bounded_when_drained() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        for i in 0..MAX_CHUNKS as u64 {
+            x.insert(i * 2, Bytes::from_static(b"a"), 1).unwrap();
+            assert_matches!(x.read(usize::MAX, false), Some(c) if c.offset == i * 2 && &c.bytes[..] == b"a");
+        }
+        assert!(x.data.is_empty());
+
+        let err = x.insert((MAX_CHUNKS as u64) * 2, Bytes::from_static(b"a"), 1);
+        assert_matches!(err, Err(TooManyChunks));
+
+        if let State::Unordered { recvd } = &x.state {
+            assert!(
+                recvd.len() <= MAX_CHUNKS + 1,
+                "recvd RangeSet len {} exceeded bound",
+                recvd.len()
+            );
+        } else {
+            panic!("expected unordered state");
+        }
+
+        x.clear();
+        if let State::Unordered { recvd } = &x.state {
+            assert!(recvd.is_empty());
+        } else {
+            panic!("expected unordered state");
+        }
+    }
+
+    #[test]
+    fn unordered_recvd_allows_duplicates_and_bridging_at_limit() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        for i in 0..MAX_CHUNKS as u64 {
+            x.insert(i * 2, Bytes::from_static(b"a"), 1).unwrap();
+            assert_matches!(x.read(usize::MAX, false), Some(_));
+        }
+
+        // Duplicate ranges and empty payloads do not grow `recvd` past `MAX_CHUNKS`.
+        x.insert(0, Bytes::from_static(b"a"), 1).unwrap();
+        assert_eq!(x.read(usize::MAX, false), None);
+        x.insert(1, Bytes::new(), 0).unwrap();
+        assert_eq!(x.read(usize::MAX, false), None);
+
+        // Bridging the gap at offset 1 merges `0..1` and `2..3`, freeing capacity for a new span.
+        x.insert(1, Bytes::from_static(b"b"), 1).unwrap();
+        assert_matches!(x.read(usize::MAX, false), Some(c) if c.offset == 1 && &c.bytes[..] == b"b");
+        if let State::Unordered { recvd } = &x.state {
+            assert_eq!(recvd.len(), MAX_CHUNKS - 1);
+        } else {
+            panic!("expected unordered state");
+        }
+
+        x.insert((MAX_CHUNKS as u64) * 2, Bytes::from_static(b"a"), 1)
+            .unwrap();
+        assert_matches!(x.read(usize::MAX, false), Some(c) if c.offset == (MAX_CHUNKS as u64) * 2);
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {
