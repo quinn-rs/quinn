@@ -1764,13 +1764,14 @@ async fn stream_stopped() {
         factory.endpoint()
     };
 
+    let (client_conn, server_conn) =
+        tokio::try_join!(client.connect(server_addr, "localhost").unwrap(), async {
+            server.accept().await.unwrap().await
+        })
+        .unwrap();
+
     let client = async move {
-        let conn = client
-            .connect(server_addr, "localhost")
-            .unwrap()
-            .await
-            .unwrap();
-        let mut stream = conn.open_uni().await.unwrap();
+        let mut stream = client_conn.open_uni().await.unwrap();
         let stopped1 = stream.stopped();
         let stopped2 = stream.stopped();
         let stopped3 = stream.stopped();
@@ -1789,18 +1790,15 @@ async fn stream_stopped() {
         assert_eq!(stopped3, Ok(Some(42u32.into())));
     };
     let client = timeout(Duration::from_millis(100), client).instrument(error_span!("client"));
-    let server = async move {
-        let conn = server.accept().await.unwrap().await.unwrap();
-        let mut stream = conn.accept_uni().await.unwrap();
+    let server = async {
+        let mut stream = server_conn.accept_uni().await.unwrap();
         let mut buf = [0u8; 2];
         stream.read_exact(&mut buf).await.unwrap();
         stream.stop(42u32.into()).unwrap();
-        conn
     }
     .instrument(error_span!("server"));
-    let (client, conn) = tokio::join!(client, server);
+    let (client, ()) = tokio::join!(client, server);
     client.expect("timeout");
-    drop(conn);
 }
 
 #[tokio::test]
