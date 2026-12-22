@@ -939,14 +939,15 @@ mod tests {
         use crate::Side;
         use crate::crypto::rustls::initial_keys;
         use crate::tests::test_provider;
-        use rustls::{CipherSuite, quic::Version};
+        use rustls::{crypto::CipherSuite, quic::Version};
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
         let suite = test_provider()
-            .cipher_suites
+            .tls13_cipher_suites
             .iter()
-            .find(|suite| suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)
-            .and_then(|suite| suite.tls13()?.quic_suite())
+            .copied()
+            .find(|suite| suite.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
+            .and_then(|suite| rustls::quic::Suite::try_from(suite).ok())
             .unwrap();
         let client = initial_keys(Version::V1, dcid, Side::Client, &suite);
         let mut buf = Vec::new();

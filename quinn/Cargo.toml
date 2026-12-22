@@ -23,7 +23,7 @@ aws-lc-rs-fips = ["proto/aws-lc-rs-fips"]
 bloom = ["proto/bloom"]
 # Records how long locks are held, and warns if they are held >= 1ms
 lock_tracking = []
-# Provides `ClientConfig::with_platform_verifier()` convenience method
+# Provides `ClientConfig::try_with_platform_verifier()` convenience method
 platform-verifier = ["proto/platform-verifier"]
 # Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
 # `CryptoProvider`
@@ -37,7 +37,7 @@ runtime-smol = ["dep:async-io", "dep:smol"]
 # Configure `tracing` to log events via `log` if no `tracing` subscriber exists.
 tracing-log = ["tracing/log", "proto/tracing-log", "udp/tracing-log"]
 # Enable rustls logging
-rustls-log = ["rustls?/logging"]
+rustls-log = ["rustls?/tracing"]
 # Enable qlog support
 qlog = ["proto/qlog"]
 
@@ -74,7 +74,8 @@ bencher = { workspace = true }
 directories-next = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls-aws-lc-rs = { workspace = true }
+rustls-util = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
 tracing-subscriber = { workspace = true }

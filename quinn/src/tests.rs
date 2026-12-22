@@ -27,7 +27,7 @@ use proto::{
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
     RootCertStore,
-    crypto::aws_lc_rs::default_provider,
+    crypto::{CryptoProvider, Identity},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use tokio::time::{sleep, timeout};
@@ -41,6 +41,10 @@ use tracing_subscriber::EnvFilter;
 use udp::RecvMeta;
 
 use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+
+pub(crate) fn test_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)
+}
 
 #[test]
 fn handshake_timeout() {
@@ -57,8 +61,7 @@ fn handshake_timeout() {
     roots.add(cert.cert.into()).unwrap();
 
     let mut client_config =
-        ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-            .unwrap();
+        ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap();
     const IDLE_TIMEOUT: Duration = Duration::from_millis(500);
     let mut transport_config = TransportConfig::default();
     transport_config
@@ -97,8 +100,7 @@ async fn close_endpoint() {
 
     let endpoint = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
     endpoint.set_default_client_config(
-        ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-            .unwrap(),
+        ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap(),
     );
 
     let conn = endpoint
@@ -303,7 +305,7 @@ impl EndpointFactory {
         let mut server_config = crate::ServerConfig::with_single_cert(
             vec![self.cert.cert.der().clone()],
             key,
-            Arc::new(default_provider()),
+            test_provider(),
         )
         .unwrap();
         server_config.transport_config(transport_config.clone());
@@ -318,8 +320,7 @@ impl EndpointFactory {
         )
         .unwrap();
         let mut client_config =
-            ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-                .unwrap();
+            ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap();
         client_config.transport_config(transport_config);
         endpoint.set_default_client_config(client_config);
 
@@ -502,11 +503,12 @@ fn blocking_server_pair(
 ) -> (Endpoint, Endpoint, Arc<HandshakeBlocker>) {
     let factory = EndpointFactory::new();
     let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
-    let server_crypto = rustls::ServerConfig::builder_with_provider(default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
+    let server_crypto = rustls::ServerConfig::builder(test_provider())
         .with_no_client_auth()
-        .with_single_cert(vec![factory.cert.cert.der().clone()], key)
+        .with_single_cert(
+            Arc::new(Identity::from_cert_chain(vec![factory.cert.cert.der().clone()]).unwrap()),
+            key,
+        )
         .unwrap();
     let mut server_config = crate::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(server_crypto).unwrap(),
@@ -529,11 +531,10 @@ fn blocking_server_pair(
     let mut roots = RootCertStore::empty();
     roots.add(factory.cert.cert.der().clone()).unwrap();
     let client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-    let client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
+    let client_crypto = rustls::ClientConfig::builder(test_provider())
         .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_no_client_auth()
+        .unwrap();
     client.set_default_client_config(ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(client_crypto).unwrap(),
     )));
@@ -860,7 +861,7 @@ async fn specific_v6_addr() {
         crate::ServerConfig::with_single_cert(
             vec![cert.cert.der().clone()],
             PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
-            Arc::new(default_provider()),
+            test_provider(),
         )
         .unwrap(),
         addr,
@@ -871,8 +872,7 @@ async fn specific_v6_addr() {
     roots.add(cert.cert.der().clone()).unwrap();
     let client = Endpoint::client(addr).unwrap();
     client.set_default_client_config(
-        ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-            .unwrap(),
+        ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap(),
     );
 
     join!(
@@ -952,12 +952,9 @@ fn run_echo(args: EchoArgs) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
         let cert = CertificateDer::from(cert.cert);
-        let mut server_config = crate::ServerConfig::with_single_cert(
-            vec![cert.clone()],
-            key.into(),
-            Arc::new(default_provider()),
-        )
-        .unwrap();
+        let mut server_config =
+            crate::ServerConfig::with_single_cert(vec![cert.clone()], key.into(), test_provider())
+                .unwrap();
 
         server_config.transport = transport_config.clone();
         let server_sock = UdpSocket::bind(args.server_addr).unwrap();
@@ -976,13 +973,11 @@ fn run_echo(args: EchoArgs) {
 
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut client_crypto =
-            rustls::ClientConfig::builder_with_provider(default_provider().into())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
+        let mut client_crypto = rustls::ClientConfig::builder(test_provider())
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+        client_crypto.key_log = Arc::new(rustls_util::KeyLogFile::new());
 
         let client = {
             let _guard = runtime.enter();
@@ -1179,8 +1174,7 @@ async fn rebind_recv() {
 
     let client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
     let mut client_config =
-        ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-            .unwrap();
+        ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap();
     client_config.transport_config(Arc::new({
         let mut cfg = TransportConfig::default();
         cfg.max_concurrent_uni_streams(1u32.into());
@@ -1188,12 +1182,9 @@ async fn rebind_recv() {
     }));
     client.set_default_client_config(client_config);
 
-    let server_config = crate::ServerConfig::with_single_cert(
-        vec![cert.clone()],
-        key.into(),
-        Arc::new(default_provider()),
-    )
-    .unwrap();
+    let server_config =
+        crate::ServerConfig::with_single_cert(vec![cert.clone()], key.into(), test_provider())
+            .unwrap();
     let server = {
         let _guard = tracing::error_span!("server").entered();
         Endpoint::server(
@@ -1963,8 +1954,7 @@ async fn connection_handles_drop_after_driver_panic() {
         let mut roots = RootCertStore::empty();
         roots.add(factory.cert.cert.der().clone()).unwrap();
         client.set_default_client_config(
-            ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-                .unwrap(),
+            ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap(),
         );
 
         let (connection, peer) = join!(

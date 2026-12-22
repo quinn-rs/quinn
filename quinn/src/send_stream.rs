@@ -507,7 +507,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig};
+    use crate::{
+        ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, tests::test_provider,
+    };
 
     #[tokio::test]
     async fn cancelled_stopped_does_not_retain_notifications() {
@@ -621,7 +623,7 @@ mod tests {
     async fn pair() -> (Endpoint, Connection, Connection) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = test_provider();
         let server =
             ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key, provider.clone())
                 .unwrap();

@@ -15,8 +15,10 @@ use rand::Rng;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring::hmac;
 use rustls::{
-    AlertDescription, RootCertStore,
-    crypto::CryptoProvider,
+    RootCertStore,
+    crypto::{CipherSuite, CryptoProvider, Identity, VerifiedIdentity, kx::NamedGroup},
+    enums::{ApplicationProtocol, ProtocolVersion},
+    error::{AlertDescription, ApiMisuse},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::WebPkiClientVerifier,
 };
@@ -587,6 +589,32 @@ fn stateless_reset_limit() {
 }
 
 #[test]
+fn peer_identity() {
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect();
+
+    let identity = pair
+        .client_conn_mut(client)
+        .crypto_session()
+        .peer_identity()
+        .unwrap()
+        .downcast::<VerifiedIdentity<'static>>()
+        .unwrap();
+    assert!(identity.expiry.is_some());
+    let Identity::X509(identity) = identity.identity else {
+        panic!("expected a certificate chain");
+    };
+    assert_eq!(identity.end_entity, CERTIFIED_KEY.cert.der().clone());
+    assert!(identity.intermediates.is_empty());
+    assert!(
+        pair.server_conn_mut(server)
+            .crypto_session()
+            .peer_identity()
+            .is_none()
+    );
+}
+
+#[test]
 fn export_keying_material_before_handshake() {
     let mut pair = Pair::default();
     let client = pair.begin_connect(client_config());
@@ -789,7 +817,7 @@ fn reject_self_signed_server_cert() {
 
     assert_matches!(pair.client_conn_mut(client_ch).poll(),
                     Some(Event::ConnectionLost { reason: ConnectionError::TransportError(error)})
-                    if error.code == TransportErrorCode::crypto(AlertDescription::UnknownCA.into()));
+                    if error.code == TransportErrorCode::crypto(AlertDescription::UnknownCa.into()));
 }
 
 #[test]
@@ -805,15 +833,16 @@ fn reject_missing_client_cert() {
     let cert = CERTIFIED_KEY.cert.der().clone();
 
     let provider = Arc::new(test_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(
-            WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider)
+    let config = rustls::ServerConfig::builder(provider.clone())
+        .with_client_cert_verifier(Arc::new(
+            WebPkiClientVerifier::builder(Arc::new(store), &provider)
                 .build()
                 .unwrap(),
+        ))
+        .with_single_cert(
+            Arc::new(Identity::from_cert_chain(vec![cert]).unwrap()),
+            PrivateKeyDer::from(key),
         )
-        .with_single_cert(vec![cert], PrivateKeyDer::from(key))
         .unwrap();
     let config = QuicServerConfig::try_from(config).unwrap();
 
@@ -1101,7 +1130,7 @@ fn zero_rtt_rejection() {
     // the existing `ClientConfig` and change the ALPN protocols to make that happen.
     let this = Arc::get_mut(&mut client_crypto).expect("QuicClientConfig is shared");
     let inner = Arc::get_mut(&mut this.inner).expect("QuicClientConfig.inner is shared");
-    inner.alpn_protocols = vec!["bar".into()];
+    inner.alpn_protocols = vec![ApplicationProtocol::from(b"bar")];
 
     // Changing protocols invalidates 0-RTT
     let client_config = ClientConfig::new(client_crypto);
@@ -1448,28 +1477,23 @@ fn alpn_success() {
         .downcast::<crypto::rustls::HandshakeData>()
         .unwrap();
     assert_eq!(hd.protocol.unwrap(), &b"bar"[..]);
-    assert_eq!(hd.protocol_version, rustls::ProtocolVersion::TLSv1_3);
+    assert_eq!(hd.protocol_version, ProtocolVersion::TLSv1_3);
 }
 
 #[test]
 fn alpn_after_hello_retry() {
     let _guard = subscribe();
     const ALPN: &[u8] = b"foo";
-    // A server without the group the client sent a key share for asks for a new
-    // ClientHello, and picks the protocol only from that one
+    // Neither test provider sends an initial key share for P-256, forcing a HelloRetryRequest.
     let mut provider = test_provider();
     provider
         .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::secp256r1);
+        .to_mut()
+        .retain(|group| group.name() == NamedGroup::secp256r1);
     let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
     let cert = CERTIFIED_KEY.cert.der().clone();
-    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], PrivateKeyDer::from(key))
-        .unwrap();
-    crypto.alpn_protocols = vec![ALPN.into()];
+    let mut crypto = QuicServerConfig::inner(vec![cert], key.into(), Arc::new(provider)).unwrap();
+    crypto.alpn_protocols = vec![ApplicationProtocol::from(ALPN)];
     let server_config =
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap()));
 
@@ -1489,6 +1513,8 @@ fn alpn_after_hello_retry() {
                         .downcast::<crypto::rustls::HandshakeData>()
                         .unwrap();
                     assert_eq!(hd.protocol.as_deref(), Some(ALPN));
+                    assert_eq!(hd.key_exchange_group, NamedGroup::secp256r1);
+                    assert!(!ready);
                     ready = true;
                 }
             }
@@ -1543,8 +1569,9 @@ fn provider_without_initial_suite() {
     let _guard = subscribe();
     let mut provider = test_provider();
     provider
-        .cipher_suites
-        .retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        .tls13_cipher_suites
+        .to_mut()
+        .retain(|suite| suite.common.suite != CipherSuite::TLS13_AES_128_GCM_SHA256);
     let provider = Arc::new(provider);
     let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
     let cert = CERTIFIED_KEY.cert.der().clone();
@@ -1553,11 +1580,15 @@ fn provider_without_initial_suite() {
 
     assert_matches!(
         ServerConfig::with_single_cert(vec![cert], key.into(), provider.clone()),
-        Err(rustls::Error::General(e)) if e.contains("TLS13_AES_128_GCM_SHA256")
+        Err(rustls::Error::ApiMisuse(
+            ApiMisuse::NoQuicInitialCipherSuite
+        ))
     );
     assert_matches!(
         ClientConfig::with_root_certificates(Arc::new(roots), provider),
-        Err(rustls::Error::General(e)) if e.contains("TLS13_AES_128_GCM_SHA256")
+        Err(rustls::Error::ApiMisuse(
+            ApiMisuse::NoQuicInitialCipherSuite
+        ))
     );
 }
 
@@ -1572,18 +1603,18 @@ fn server_crypto_with_bounded_early_data() {
 
     assert_matches!(
         QuicServerConfig::try_from(crypto).err(),
-        Some(rustls::Error::General(e)) if e.contains("max early data")
+        Some(rustls::Error::ApiMisuse(
+            ApiMisuse::QuicRestrictsMaxEarlyDataSize
+        ))
     );
 }
 
-// aws-lc-rs does not build for wasm32-unknown-unknown, which leaves the deprecated ring provider
-#[cfg_attr(all(target_family = "wasm", target_os = "unknown"), allow(deprecated))]
 pub(crate) fn test_provider() -> CryptoProvider {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    use rustls::crypto::aws_lc_rs::default_provider;
+    use rustls_aws_lc_rs::DEFAULT_PROVIDER;
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    use rustls::crypto::ring::default_provider;
-    default_provider()
+    use rustls_ring::DEFAULT_PROVIDER;
+    DEFAULT_PROVIDER
 }
 
 #[test]
@@ -5411,13 +5442,14 @@ fn pad_server_initial_to_min_mtu() {
         .initial_mtu(1452)
         .min_mtu(MIN_MTU)
         .mtu_discovery_config(None);
-    // A server limited to X25519 sends a short first datagram, a ServerHello or a
+    // A server limited to P-256 sends a short first datagram, a ServerHello or a
     // HelloRetryRequest. A ServerHello with a post-quantum key share would fill the datagram
     // and leave nothing to pad
     let mut provider = test_provider();
     provider
         .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        .to_mut()
+        .retain(|group| group.name() == NamedGroup::secp256r1);
     let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
     let cert = CERTIFIED_KEY.cert.der().clone();
     let crypto = QuicServerConfig::inner(vec![cert], key.into(), Arc::new(provider)).unwrap();

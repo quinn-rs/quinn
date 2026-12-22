@@ -135,7 +135,7 @@ fn configure_connector(node_cert: CertificateDer<'static>) -> quinn::ClientConfi
 
     let mut peer_cfg = quinn::ClientConfig::with_root_certificates(
         Arc::new(roots),
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER),
     )
     .unwrap();
     peer_cfg.transport_config(Arc::new(transport_config));
@@ -148,7 +148,7 @@ fn configure_listener() -> (quinn::ServerConfig, CertificateDer<'static>) {
     let mut our_cfg = quinn::ServerConfig::with_single_cert(
         vec![our_cert.clone()],
         our_priv_key.into(),
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER),
     )
     .unwrap();
 

@@ -6,11 +6,11 @@ use std::{
 };
 
 #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
-use rustls::OtherError;
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 use rustls::client::WebPkiServerVerifier;
 #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 use rustls::crypto::CryptoProvider;
+#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+use rustls::error::OtherError;
 #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
@@ -645,9 +645,11 @@ impl ClientConfig {
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, rustls::Error> {
         Ok(Self::new(Arc::new(crypto::rustls::QuicClientConfig::new(
-            WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
-                .build()
-                .map_err(|e| OtherError(Arc::new(e)))?,
+            Arc::new(
+                WebPkiServerVerifier::builder(roots, &provider)
+                    .build()
+                    .map_err(OtherError::new)?,
+            ),
             provider,
         )?)))
     }

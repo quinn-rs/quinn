@@ -1,4 +1,4 @@
-#![cfg(all(feature = "rustls", feature = "aws-lc-rs"))]
+#![cfg(feature = "rustls")]
 
 use std::{
     error::Error,
@@ -7,11 +7,7 @@ use std::{
 };
 
 use rustls::{
-    NamedGroup,
-    crypto::{
-        CryptoProvider,
-        aws_lc_rs::{default_provider, kx_group::X25519MLKEM768},
-    },
+    crypto::{Identity, kx::NamedGroup},
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
 };
 use tracing::info;
@@ -83,11 +79,10 @@ fn make_client_endpoint(
 ) -> Result<Endpoint, Box<dyn Error + Send + Sync + 'static>> {
     let mut certs = rustls::RootCertStore::empty();
     certs.add(server_cert)?;
-    let rustls_config = rustls::ClientConfig::builder_with_provider(post_quantum_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let rustls_config = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
         .with_root_certificates(certs)
-        .with_no_client_auth();
+        .with_no_client_auth()
+        .unwrap();
 
     let client_cfg =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(rustls_config).unwrap()));
@@ -105,11 +100,12 @@ fn make_server_endpoint(
     let cert = CertificateDer::from(cert.cert);
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(
-            rustls::ServerConfig::builder_with_provider(post_quantum_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
+            rustls::ServerConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
                 .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key.into())
+                .with_single_cert(
+                    Arc::new(Identity::from_cert_chain(vec![cert.clone()]).unwrap()),
+                    key.into(),
+                )
                 .unwrap(),
         )
         .unwrap(),
@@ -121,13 +117,4 @@ fn make_server_endpoint(
 
     let endpoint = Endpoint::server(server_config, bind_addr)?;
     Ok((endpoint, cert))
-}
-
-fn post_quantum_provider() -> Arc<CryptoProvider> {
-    let mut provider = default_provider();
-    provider
-        .kx_groups
-        .retain(|group| group.name() != NamedGroup::X25519MLKEM768);
-    provider.kx_groups.insert(0, X25519MLKEM768);
-    Arc::new(provider)
 }
