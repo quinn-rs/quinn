@@ -978,6 +978,7 @@ impl RecvState {
                                         .unwrap()
                                         .send(ConnectionEvent::Proto(event));
                                 }
+                                Some(DatagramEvent::IncomingData(_)) => {}
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, sender);
                                 }

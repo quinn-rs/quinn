@@ -74,6 +74,9 @@ pub use crate::endpoint::{
     AcceptError, Accepted, Accepting, ConnectError, ConnectionHandle, DatagramEvent, Endpoint,
     Incoming, RetryError,
 };
+#[cfg(feature = "rustls")]
+#[doc(hidden)]
+pub use crate::endpoint::{RustlsAccepted, RustlsAcceptor};
 
 mod packet;
 pub use packet::{
