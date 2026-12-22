@@ -86,8 +86,10 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
 pub trait UdpSender: Send + Sync + Debug + 'static {
     /// Send a UDP datagram, or register to be woken if sending may succeed in the future.
     ///
-    /// Usually implementations of this will poll the socket for writability before trying to
-    /// write to them, and retry both if writing fails.
+    /// Quinn polls once per stateless endpoint response with a no-op waker.
+    /// If this returns `Poll::Pending`, Quinn discards that response and may
+    /// pass a different transmit on the next call. Try to send immediately
+    /// when the socket is writable, even if a previous call returned `Poll::Pending`.
     ///
     /// Quinn will create multiple [`UdpSender`]s, one for each task it's using it from. Thus it's
     /// important to poll the underlying socket in a way that doesn't overwrite wakers.
@@ -144,7 +146,7 @@ where
     /// that resolves once the socket is write-ready.
     ///
     /// See also the bounds on this struct's [`UdpSender`] implementation.
-    #[cfg(any(feature = "runtime-smol", feature = "runtime-tokio",))]
+    #[cfg(feature = "runtime-tokio")]
     fn new(inner: Socket, make_fut: MakeWritableFutFn) -> Self {
         Self {
             last_send_error: None,
@@ -280,7 +282,7 @@ mod smol;
 #[cfg(feature = "runtime-smol")]
 pub use smol::*;
 
-#[cfg(all(test, any(feature = "runtime-tokio", feature = "runtime-smol")))]
+#[cfg(all(test, feature = "runtime-tokio"))]
 mod tests {
     use std::{future, task::Waker};
 
