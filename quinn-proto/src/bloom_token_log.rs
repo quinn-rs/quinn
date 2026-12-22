@@ -3,7 +3,7 @@ use std::{
     f64::consts::LN_2,
     hash::{BuildHasher, Hasher},
     mem::{size_of, take},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
 use fastbloom::BloomFilter;
@@ -67,11 +67,15 @@ impl TokenLog for BloomTokenLog {
             return Err(TokenReuseError);
         }
 
-        let mut guard = self.0.lock().unwrap();
+        let Some(expires_at) = issued.checked_add(lifetime) else {
+            warn!("BloomTokenLog presented with overflowing token lifetime");
+            return Err(TokenReuseError);
+        };
+
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
 
         // calculate how many periods past period 1 the token expires
-        let expires_at = issued + lifetime;
         let Ok(periods_forward) = expires_at
             .duration_since(state.period_1_start)
             .map(|duration| duration.as_nanos() / lifetime.as_nanos())
@@ -163,16 +167,17 @@ impl Filter {
                     return Err(TokenReuseError);
                 }
 
-                if hset.capacity() * size_of::<u64>() <= config.filter_max_bytes {
+                if hset.capacity().saturating_mul(size_of::<u64>()) <= config.filter_max_bytes {
                     return Ok(());
                 }
 
                 // convert to bloom
                 // avoid panicking if user passed in filter_max_bytes of 0. we document that this
                 // limit is approximate, so just fudge it up to 1.
-                let mut bloom = BloomFilter::with_num_bits((config.filter_max_bytes * 8).max(1))
-                    .hasher(FxBuildHasher)
-                    .hashes(config.k_num);
+                let mut bloom =
+                    BloomFilter::with_num_bits(config.filter_max_bytes.saturating_mul(8).max(1))
+                        .hasher(FxBuildHasher)
+                        .hashes(config.k_num);
                 for item in &*hset {
                     bloom.insert(item);
                 }
@@ -364,5 +369,37 @@ mod test {
     #[test]
     fn k_num_zero() {
         test_doesnt_panic(BloomTokenLog::new(100, 0));
+    }
+
+    #[test]
+    fn extreme_lifetime_does_not_panic_or_poison() {
+        let log = BloomTokenLog::new_expected_items(1024, 16);
+
+        assert!(
+            log.check_and_insert(1, SystemTime::now(), Duration::from_secs(u64::MAX))
+                .is_err()
+        );
+        assert!(!log.0.is_poisoned());
+        assert!(
+            log.check_and_insert(2, SystemTime::now(), Duration::from_secs(1))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn recovers_from_poisoned_mutex() {
+        let log = BloomTokenLog::new_expected_items(1024, 16);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = log.0.lock().unwrap();
+            panic!("deliberately poison BloomTokenLog");
+        }));
+        assert!(result.is_err());
+        assert!(log.0.is_poisoned());
+
+        let now = SystemTime::now();
+        let lifetime = Duration::from_secs(60);
+        assert!(log.check_and_insert(42, now, lifetime).is_ok());
+        assert!(log.check_and_insert(42, now, lifetime).is_err());
     }
 }

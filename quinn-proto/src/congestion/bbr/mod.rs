@@ -160,7 +160,7 @@ impl Bbr {
         // In most cases, the cycle is advanced after an RTT passes.
         let mut should_advance_gain_cycling = self
             .last_cycle_start
-            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
+            .map(|last_cycle_start| now.saturating_duration_since(last_cycle_start) > self.min_rtt)
             .unwrap_or(false);
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
@@ -242,9 +242,11 @@ impl Bbr {
                     // ProbeRtt.  The CWND during ProbeRtt is
                     // kMinimumCongestionWindow, but we allow an extra packet since QUIC
                     // checks CWND before sending a packet.
-                    if bytes_in_flight < self.get_probe_rtt_cwnd() + self.current_mtu {
+                    if bytes_in_flight < self.get_probe_rtt_cwnd().saturating_add(self.current_mtu)
+                    {
                         const K_PROBE_RTT_TIME: Duration = Duration::from_millis(200);
-                        self.exit_probe_rtt_at = Some(now + K_PROBE_RTT_TIME);
+                        self.exit_probe_rtt_at =
+                            Some(now.checked_add(K_PROBE_RTT_TIME).unwrap_or(now));
                     }
                 }
                 Some(exit_time) if is_round_start && now >= exit_time => {
@@ -263,7 +265,7 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let bdp = self.min_rtt.as_micros().saturating_mul(bw as u128);
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -313,21 +315,21 @@ impl Bbr {
         let mut target_window = self.get_target_cwnd(self.cwnd_gain);
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
-            target_window += self.ack_aggregation.max_ack_height.get();
+            target_window = target_window.saturating_add(self.ack_aggregation.max_ack_height.get());
         } else {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
-            target_window += excess_acked;
+            target_window = target_window.saturating_add(excess_acked);
         }
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
         // time.
         if self.is_at_full_bandwidth {
-            self.cwnd = target_window.min(self.cwnd + bytes_acked);
+            self.cwnd = target_window.min(self.cwnd.saturating_add(bytes_acked));
         } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
-            self.cwnd += bytes_acked;
+            self.cwnd = self.cwnd.saturating_add(bytes_acked);
         }
 
         // Enforce the limits on the congestion window.
@@ -342,7 +344,7 @@ impl Bbr {
         }
         // Set up the initial recovery window.
         if self.recovery_window == 0 {
-            self.recovery_window = self.min_cwnd.max(in_flight + bytes_acked);
+            self.recovery_window = self.min_cwnd.max(in_flight.saturating_add(bytes_acked));
             return;
         }
 
@@ -357,14 +359,14 @@ impl Bbr {
         // In CONSERVATION mode, just subtracting losses is sufficient.  In GROWTH,
         // release additional |bytes_acked| to achieve a slow-start-like behavior.
         if self.recovery_state == RecoveryState::Growth {
-            self.recovery_window += bytes_acked;
+            self.recovery_window = self.recovery_window.saturating_add(bytes_acked);
         }
 
         // Sanity checks.  Ensure that we always allow to send at least an MSS or
         // |bytes_acked| in response, whichever is larger.
         self.recovery_window = self
             .recovery_window
-            .max(in_flight + bytes_acked)
+            .max(in_flight.saturating_add(bytes_acked))
             .max(self.min_cwnd);
     }
 
@@ -407,7 +409,7 @@ impl Controller for Bbr {
     ) {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
-        self.acked_bytes += bytes;
+        self.acked_bytes = self.acked_bytes.saturating_add(bytes);
         if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
         }
@@ -438,7 +440,7 @@ impl Controller for Bbr {
                 self.max_acked_packet_number > self.current_round_trip_end_packet_number;
             if is_round_start {
                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
-                self.round_count += 1;
+                self.round_count = self.round_count.saturating_add(1);
             }
         }
 
@@ -473,7 +475,7 @@ impl Controller for Bbr {
         _is_ecn: bool,
         lost_bytes: u64,
     ) {
-        self.loss_state.lost_bytes += lost_bytes;
+        self.loss_state.lost_bytes = self.loss_state.lost_bytes.saturating_add(lost_bytes);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -497,7 +499,7 @@ impl Controller for Bbr {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            pacing_rate: Some(self.pacing_rate.saturating_mul(8)),
             bandwidth_estimate: (bandwidth_estimate != 0)
                 .then(|| bandwidth_estimate.saturating_mul(8)),
         }
@@ -563,11 +565,12 @@ impl AckAggregationState {
     ) -> u64 {
         // Compute how many bytes are expected to be delivered, assuming max
         // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
-            * now
-                .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
-                .as_micros() as u64
-            / 1_000_000;
+        let elapsed_us = now
+            .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
+            .as_micros();
+        let expected_bytes_acked =
+            u64::try_from((max_bandwidth as u128).saturating_mul(elapsed_us) / 1_000_000)
+                .unwrap_or(u64::MAX);
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.
@@ -580,7 +583,9 @@ impl AckAggregationState {
 
         // Compute how many extra bytes were delivered vs max bandwidth.
         // Include the bytes most recently acknowledged to account for stretch acks.
-        self.aggregation_epoch_bytes += newly_acked_bytes;
+        self.aggregation_epoch_bytes = self
+            .aggregation_epoch_bytes
+            .saturating_add(newly_acked_bytes);
         let diff = self.aggregation_epoch_bytes - expected_bytes_acked;
         self.max_ack_height.update_max(round, diff);
         diff
@@ -674,5 +679,167 @@ mod tests {
             .on_ack(start + interval * 3, start + interval, 1200, 0, false);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+
+    #[test]
+    fn ack_accounting_does_not_overflow() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(10));
+
+        bbr.on_sent(now, 1200, 1);
+        bbr.on_sent(now + Duration::from_millis(1), 1200, 2);
+        bbr.on_ack(now + Duration::from_millis(10), now, 1200, false, &rtt);
+        bbr.on_end_acks(now + Duration::from_millis(10), 1200, false, Some(1));
+
+        // Exit initial ProbeRtt after 200ms on a new round so Startup cwnd growth runs.
+        let t = now + Duration::from_millis(220);
+        bbr.on_sent(t - Duration::from_millis(5), 1200, 3);
+        bbr.on_ack(t, now + Duration::from_millis(1), 1200, false, &rtt);
+        bbr.on_end_acks(t, 1200, false, Some(3));
+        assert_eq!(bbr.mode, Mode::Startup);
+
+        // Keep `t` equal to `aggregation_epoch_start_time` so `expected_bytes_acked == 0` and
+        // `update_ack_aggregation_bytes` accumulates `newly_acked_bytes` into the active epoch.
+        let epoch_start = bbr.ack_aggregation.aggregation_epoch_bytes;
+        bbr.on_ack(t, now + Duration::from_millis(1), 1200, false, &rtt);
+        bbr.on_end_acks(t, 1200, false, Some(3));
+        assert_eq!(
+            bbr.ack_aggregation.aggregation_epoch_bytes,
+            epoch_start + 1200
+        );
+
+        bbr.on_sent(t + Duration::from_millis(1), u64::MAX, 4);
+        bbr.on_ack(t, now + Duration::from_millis(1), 1200, false, &rtt);
+        bbr.on_ack(t, now + Duration::from_millis(1), u64::MAX, false, &rtt);
+        assert_eq!(bbr.acked_bytes, u64::MAX);
+
+        bbr.on_congestion_event(t, now + Duration::from_millis(1), false, false, u64::MAX);
+        bbr.on_congestion_event(t, now + Duration::from_millis(1), false, false, 1200);
+        assert_eq!(bbr.loss_state.lost_bytes, u64::MAX);
+
+        bbr.on_end_acks(t, u64::MAX, false, Some(4));
+        assert_eq!(bbr.ack_aggregation.aggregation_epoch_bytes, u64::MAX);
+        assert_eq!(bbr.cwnd, u64::MAX);
+        assert_eq!(bbr.window(), u64::MAX);
+        assert_eq!(bbr.metrics().congestion_window, u64::MAX);
+    }
+
+    #[test]
+    fn ack_aggregation_and_target_cwnd_do_not_overflow() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_secs(20));
+
+        bbr.on_sent(start, 1200, 1);
+        bbr.on_sent(start + Duration::from_nanos(1), 1200, 2);
+        bbr.on_ack(start + Duration::from_millis(10), start, 1200, false, &rtt);
+        bbr.on_ack(
+            start + Duration::from_millis(10) + Duration::from_nanos(1),
+            start + Duration::from_nanos(1),
+            1200,
+            false,
+            &rtt,
+        );
+        // The unscaled BDP intermediate (min_rtt.as_micros() * bw = 20_000_000 * 1.2e12)
+        // overflows u64::MAX before division by 1_000_000 in get_target_cwnd.
+        let ack_time = start + Duration::from_millis(10) + Duration::from_nanos(1);
+        bbr.on_end_acks(ack_time, 1200, false, Some(2));
+        assert_eq!(bbr.get_target_cwnd(1.0), 24_000_000_000_000);
+        assert_eq!(bbr.get_probe_rtt_cwnd(), 18_000_000_000_000);
+        assert_eq!(bbr.ack_aggregation.aggregation_epoch_bytes, 2400);
+        assert_eq!(
+            bbr.ack_aggregation.aggregation_epoch_start_time,
+            Some(ack_time)
+        );
+        assert_eq!(
+            bbr.metrics().bandwidth_estimate,
+            Some(1_200_000_000_000 * 8)
+        );
+        assert_eq!(bbr.window(), 18_000_000_000_000);
+
+        // An idle gap of 15 minutes also overflows u64 duration_us * max_bandwidth in
+        // update_ack_aggregation_bytes before dividing by 1_000_000.
+        let after_idle = start + Duration::from_secs(15 * 60);
+        bbr.on_ack(after_idle, start, 1200, false, &rtt);
+        bbr.on_end_acks(after_idle, 0, false, Some(2));
+        assert_eq!(bbr.ack_aggregation.aggregation_epoch_bytes, 1200);
+        assert_eq!(
+            bbr.ack_aggregation.aggregation_epoch_start_time,
+            Some(after_idle)
+        );
+        assert_eq!(
+            bbr.metrics().bandwidth_estimate,
+            Some(1_200_000_000_000 * 8)
+        );
+        assert_eq!(bbr.window(), bbr.get_probe_rtt_cwnd());
+    }
+
+    #[test]
+    fn ack_aggregation_distinguishes_u128_from_wrapping_and_premature_saturation() {
+        let start = Instant::now();
+        let mut state = AckAggregationState {
+            max_ack_height: MinMax::default(),
+            aggregation_epoch_start_time: Some(start),
+            aggregation_epoch_bytes: 20_000_000_000_000,
+        };
+        let now = start + Duration::from_micros(1_u64 << 20);
+        let diff = state.update_ack_aggregation_bytes(1200, now, 1, 1_u64 << 45);
+        // 2^45 * 2^20 / 1_000_000 = 36_893_488_147_419 > 20_000_000_000_000,
+        // so the epoch resets rather than wrapping (0) or prematurely saturating
+        // (18_446_744_073_709).
+        assert_eq!(diff, 0);
+        assert_eq!(state.aggregation_epoch_bytes, 1200);
+        assert_eq!(state.aggregation_epoch_start_time, Some(now));
+    }
+
+    #[test]
+    fn startup_pacing_rate_and_metrics_do_not_overflow_with_large_initial_window() {
+        let mut config = BbrConfig::default();
+        config.initial_window(20_000_000_000);
+        let mut bbr = Bbr::new(Arc::new(config), 1200);
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+
+        bbr.on_sent(start, 1200, 1);
+        bbr.on_sent(start + Duration::from_millis(10), 1200, 2);
+        bbr.on_ack(start + Duration::from_millis(100), start, 1200, false, &rtt);
+        bbr.on_ack(
+            start + Duration::from_millis(110),
+            start + Duration::from_millis(10),
+            1200,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(start + Duration::from_millis(110), 0, false, Some(2));
+
+        assert_eq!(bbr.pacing_rate, 200_000_000_000);
+        assert_eq!(bbr.metrics().pacing_rate, Some(200_000_000_000 * 8));
+
+        let mut max_config = BbrConfig::default();
+        max_config.initial_window(u64::MAX);
+        let mut max_bbr = Bbr::new(Arc::new(max_config), 1200);
+        let small_rtt = RttEstimator::new(Duration::from_millis(1));
+
+        max_bbr.on_sent(start, 1200, 1);
+        max_bbr.on_sent(start + Duration::from_millis(1), 1200, 2);
+        max_bbr.on_ack(
+            start + Duration::from_millis(10),
+            start,
+            1200,
+            false,
+            &small_rtt,
+        );
+        max_bbr.on_ack(
+            start + Duration::from_millis(11),
+            start + Duration::from_millis(1),
+            1200,
+            false,
+            &small_rtt,
+        );
+        max_bbr.on_end_acks(start + Duration::from_millis(11), 0, false, Some(2));
+
+        assert_eq!(max_bbr.pacing_rate, u64::MAX);
+        assert_eq!(max_bbr.metrics().pacing_rate, Some(u64::MAX));
     }
 }
