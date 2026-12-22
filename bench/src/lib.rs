@@ -68,9 +68,14 @@ pub async fn connect_client(
     let mut roots = RootCertStore::empty();
     roots.add(server_cert)?;
 
+    // Initial packets always use AES-128-GCM, so rustls requires it in the provider. The server
+    // picks the first cipher suite the client offers.
     let default_provider = rustls::crypto::aws_lc_rs::default_provider();
     let provider = rustls::crypto::CryptoProvider {
-        cipher_suites: vec![opt.cipher.as_rustls()],
+        cipher_suites: match opt.cipher {
+            CipherSuite::Aes128 => vec![opt.cipher.as_rustls()],
+            _ => vec![opt.cipher.as_rustls(), CipherSuite::Aes128.as_rustls()],
+        },
         ..default_provider
     };
 
@@ -80,12 +85,7 @@ pub async fn connect_client(
         .with_root_certificates(roots)
         .with_no_client_auth();
 
-    // Initial packets always use AES-128-GCM, independent of the negotiated cipher suite
-    let initial = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(|suite| suite.quic_suite())
-        .unwrap();
-    let crypto = QuicClientConfig::with_initial(Arc::new(crypto), initial)?;
+    let crypto = QuicClientConfig::try_from(crypto)?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     client_config.transport_config(Arc::new(transport_config(&opt)));
 
