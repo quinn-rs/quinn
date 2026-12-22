@@ -342,6 +342,8 @@ impl Endpoint {
             endpoint.refuse(incoming);
         }
         self.inner.shared.incoming.notify_waiters();
+        #[cfg(feature = "rustls")]
+        endpoint.recv_state.wake_acceptors();
     }
 
     /// Wait for all connections on the endpoint to be cleanly shut down
@@ -441,6 +443,8 @@ impl Drop for EndpointDriver {
         let mut endpoint = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         endpoint.driver_lost = true;
         self.0.shared.incoming.notify_waiters();
+        #[cfg(feature = "rustls")]
+        endpoint.recv_state.wake_acceptors();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
         // connections.
         endpoint.recv_state.connections.senders.clear();
@@ -502,6 +506,113 @@ impl EndpointInner {
             self.shared.idle.notify_waiters();
         }
         result
+    }
+
+    #[cfg(feature = "rustls")]
+    pub(crate) fn start_rustls_accept(
+        &self,
+        incoming: proto::Incoming,
+    ) -> Result<(proto::Accepting, Arc<dyn Runtime>), ConnectionError> {
+        let mut state = self.state.lock().unwrap();
+        Ok((state.start_accept(incoming, None)?, state.runtime.clone()))
+    }
+
+    #[cfg(feature = "rustls")]
+    pub(crate) fn poll_rustls_acceptor(
+        &self,
+        cx: &Context<'_>,
+        accepting: &mut proto::Accepting,
+        acceptor: &mut proto::RustlsAcceptor,
+    ) -> Result<Option<proto::RustlsAccepted>, ConnectionError> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.driver_lost || state.recv_state.connections.close.is_some() {
+                return Err(ConnectionError::LocallyClosed);
+            }
+            // Register before taking the snapshot so new datagrams always wake this task.
+            state
+                .recv_state
+                .acceptors
+                .insert(accepting.incoming_idx(), cx.waker().clone());
+            state.inner.buffer_rustls_acceptor_input(accepting);
+        }
+
+        let mut response_buffer = Vec::new();
+        let (accepted, response) =
+            accepting.poll_rustls_acceptor(acceptor, &mut response_buffer)?;
+
+        let mut state = self.state.lock().unwrap();
+        if state.driver_lost || state.recv_state.connections.close.is_some() {
+            return Err(ConnectionError::LocallyClosed);
+        }
+        if let Some(transmit) = response {
+            respond(transmit, &response_buffer, &mut state.sender);
+        }
+        if accepted.is_some() {
+            state.recv_state.acceptors.remove(&accepting.incoming_idx());
+        }
+        Ok(accepted)
+    }
+
+    #[cfg(feature = "rustls")]
+    pub(crate) fn accept_rustls(
+        &self,
+        mut accepting: proto::Accepting,
+        accepted: proto::RustlsAccepted,
+        server_config: Option<Arc<ServerConfig>>,
+    ) -> Result<Connecting, ConnectionError> {
+        let selection = {
+            let mut state = self.state.lock().unwrap();
+            if state.driver_lost || state.recv_state.connections.close.is_some() {
+                Err(ConnectionError::LocallyClosed)
+            } else {
+                let now = state.runtime.now();
+                state
+                    .inner
+                    .select_accepting_config(&mut accepting, server_config, now)
+            }
+        };
+        if let Err(cause) = selection {
+            self.fail_rustls_accepting(accepting, cause.clone());
+            return Err(cause);
+        }
+
+        self.finish_accept(accepting.finish_from_rustls(accepted))
+    }
+
+    #[cfg(feature = "rustls")]
+    pub(crate) fn fail_rustls_accepting(
+        &self,
+        accepting: proto::Accepting,
+        cause: ConnectionError,
+    ) {
+        // This path is also used by Drop after driver loss.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.recv_state.acceptors.remove(&accepting.incoming_idx());
+        state.pending_accepts -= 1;
+        state.stats.refused_handshakes += 1;
+        let mut response_buffer = Vec::new();
+        let error = state
+            .inner
+            .fail_accepting(accepting, cause, &mut response_buffer);
+        if let Some(transmit) = error.response {
+            respond(transmit, &response_buffer, &mut state.sender);
+        }
+        if state.is_idle() {
+            self.shared.idle.notify_waiters();
+        }
+    }
+
+    #[cfg(feature = "rustls")]
+    pub(crate) fn refuse_rustls_accepting(&self, accepting: proto::Accepting) {
+        self.fail_rustls_accepting(
+            accepting,
+            proto::TransportError::new(
+                proto::TransportErrorCode::CONNECTION_REFUSED,
+                String::new(),
+            )
+            .into(),
+        );
     }
 
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
@@ -883,6 +994,8 @@ impl std::ops::Deref for EndpointRef {
 
 /// State directly involved in handling incoming packets
 struct RecvState {
+    #[cfg(feature = "rustls")]
+    acceptors: FxHashMap<usize, Waker>,
     incoming: VecDeque<proto::Incoming>,
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
@@ -907,10 +1020,19 @@ impl RecvState {
                 sender,
                 close: None,
             },
+            #[cfg(feature = "rustls")]
+            acceptors: FxHashMap::default(),
             incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
             datagrams: BytesMut::with_capacity(datagram_capacity),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
+        }
+    }
+
+    #[cfg(feature = "rustls")]
+    fn wake_acceptors(&mut self) {
+        for (_, waker) in self.acceptors.drain() {
+            waker.wake();
         }
     }
 
@@ -986,7 +1108,12 @@ impl RecvState {
                                         .unwrap()
                                         .send(ConnectionEvent::Proto(event));
                                 }
-                                Some(DatagramEvent::IncomingData(_)) => {}
+                                Some(DatagramEvent::IncomingData(_incoming_idx)) => {
+                                    #[cfg(feature = "rustls")]
+                                    if let Some(waker) = self.acceptors.remove(&_incoming_idx) {
+                                        waker.wake();
+                                    }
+                                }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, sender);
                                 }

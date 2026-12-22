@@ -77,6 +77,8 @@ pub use crate::connection::{
     RemoteAddressWatcher, SendDatagram, SendDatagramError,
 };
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
+#[cfg(feature = "rustls")]
+pub use crate::incoming::{Accepted, Acceptor};
 pub use crate::incoming::{Incoming, IncomingFuture, RetryError};
 pub use crate::recv_stream::{ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError};
 #[cfg(feature = "runtime-smol")]
