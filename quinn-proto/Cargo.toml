@@ -18,16 +18,16 @@ aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm
 aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["dep:fastbloom"]
-# Enable rustls, which also needs `aws-lc-rs` or `ring`; the application supplies the rustls
-# `CryptoProvider`
+# Enable rustls with an application-supplied `CryptoProvider`.
+# The default token keys still require `aws-lc-rs` or `ring`.
 rustls = ["dep:rustls"]
 ring = ["dep:ring"]
-# Provides `ClientConfig::with_platform_verifier()` convenience method
+# Provides `ClientConfig::try_with_platform_verifier()` convenience method
 platform-verifier = ["dep:rustls-platform-verifier"]
 # Configure `tracing` to log events via `log` if no `tracing` subscriber exists.
 tracing-log = ["tracing/log"]
 # Enable rustls logging
-rustls-log = ["rustls?/logging"]
+rustls-log = ["rustls?/tracing"]
 # Enable qlog support
 qlog = ["dep:qlog"]
 
@@ -61,15 +61,16 @@ web-time = { workspace = true }
 assert_matches = { workspace = true }
 hex-literal = { workspace = true  }
 rcgen = { workspace = true }
+rustls-util = { workspace = true }
 tracing-subscriber = { workspace = true }
 wasm-bindgen-test = { workspace = true }
 
 # The rustls provider for tests; aws-lc-rs does not build for wasm*-unknown-unknown
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
-rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls-aws-lc-rs = { workspace = true }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
-rustls = { workspace = true, features = ["ring"] }
+rustls-ring = "=0.24.0-dev.3"
 
 [lints]
 workspace = true

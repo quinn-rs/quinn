@@ -3,7 +3,7 @@
 //! The protocol logic in Quinn is contained in types that abstract over the actual
 //! cryptographic protocol used. This module contains the traits used for this
 //! abstraction layer as well as a single implementation of these traits that uses
-//! *ring* and rustls to implement the TLS protocol support.
+//! rustls and the application's crypto provider for TLS.
 //!
 //! Note that usage of any protocol (version) other than TLS 1.3 does not conform to any
 //! published versions of the specification, and will not be supported in QUIC v1.
@@ -12,14 +12,11 @@ use std::{any::Any, str, sync::Arc};
 
 use bytes::BytesMut;
 // The verifier can be enabled without the rustls integration.
-#[cfg(all(
-    feature = "platform-verifier",
-    not(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))
-))]
+#[cfg(all(feature = "platform-verifier", not(feature = "rustls")))]
 use rustls_platform_verifier as _;
 
 use crate::{
-    ConnectError, Side, TransportError, shared::ConnectionId,
+    ConnectError, Side, SpaceId, TransportError, shared::ConnectionId,
     transport_parameters::TransportParameters,
 };
 
@@ -27,7 +24,7 @@ use crate::{
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub(crate) mod ring_like;
 /// TLS interface based on rustls
-#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+#[cfg(feature = "rustls")]
 pub mod rustls;
 
 /// A cryptographic session (commonly TLS)
@@ -60,13 +57,14 @@ pub trait Session: Send + Sync + 'static {
 
     /// Read bytes of handshake data
     ///
-    /// This should be called with the contents of `CRYPTO` frames. If it returns `Ok`, the
-    /// caller should call `write_handshake()` to check if the crypto protocol has anything
-    /// to send to the peer. This method will only return `true` the first time that
-    /// handshake data is available. Future calls will always return false.
+    /// This should be called with the contents of `CRYPTO` frames and the packet number space
+    /// they were received in. If it returns `Ok`, the caller should call `write_handshake()`
+    /// to check if the crypto protocol has anything to send to the peer. This method will
+    /// only return `true` the first time that handshake data is available. Future calls will
+    /// always return false.
     ///
     /// On success, returns `true` iff `self.handshake_data()` has been populated.
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
     /// The peer's QUIC transport parameters
     ///
@@ -145,6 +143,19 @@ pub trait ServerConfig: Send + Sync {
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn Session>;
+
+    /// Continue a server session after rustls has read the ClientHello.
+    #[cfg(feature = "rustls")]
+    fn start_session_from_accepted(
+        self: Arc<Self>,
+        _version: u32,
+        _params: &TransportParameters,
+        _accepted: rustls::Accepted,
+    ) -> Result<Box<dyn Session>, TransportError> {
+        Err(TransportError::INTERNAL_ERROR(
+            "server crypto config does not support rustls acceptor",
+        ))
+    }
 }
 
 /// Keys used to protect packet payloads

@@ -21,8 +21,7 @@ use crate::{
 /// across QUIC versions), which gives us the destination CID and allows us
 /// to inspect the version and packet type (which depends on the version).
 /// This information allows us to fully decode and decrypt the packet.
-#[cfg_attr(test, derive(Clone))]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PartialDecode {
     plain_header: ProtectedHeader,
     buf: io::Cursor<BytesMut>,
@@ -881,9 +880,10 @@ const KEY_PHASE_BIT: u8 = 0x04;
 
 /// Packet number space identifiers
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) enum SpaceId {
+pub enum SpaceId {
     /// Unprotected packets, used to bootstrap the handshake
     Initial = 0,
+    /// Packets protected with handshake keys
     Handshake = 1,
     /// Application data space, used for 0-RTT and post-handshake/1-RTT packets
     Data = 2,
@@ -936,14 +936,18 @@ mod tests {
     #[test]
     fn header_encoding() {
         use crate::Side;
-        use crate::crypto::rustls::{initial_keys, initial_suite_from_provider};
+        use crate::crypto::rustls::initial_keys;
         use crate::tests::test_provider;
-        use rustls::quic::Version;
+        use rustls::{crypto::CipherSuite, quic::Version};
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
-        let provider = test_provider();
-
-        let suite = initial_suite_from_provider(&std::sync::Arc::new(provider)).unwrap();
+        let suite = test_provider()
+            .tls13_cipher_suites
+            .iter()
+            .copied()
+            .find(|suite| suite.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
+            .and_then(|suite| rustls::quic::Suite::try_from(suite).ok())
+            .unwrap();
         let client = initial_keys(Version::V1, dcid, Side::Client, &suite);
         let mut buf = Vec::new();
         let header = Header::Initial(InitialHeader {

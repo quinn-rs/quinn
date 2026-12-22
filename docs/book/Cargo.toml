@@ -13,7 +13,8 @@ anyhow.workspace = true
 bytes = { workspace = true }
 quinn = { version = "0.12.0", path = "../../quinn" }
 rcgen.workspace = true
-rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls = { workspace = true }
+rustls-aws-lc-rs = { workspace = true }
 
 [lints]
 workspace = true

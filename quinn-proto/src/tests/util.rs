@@ -13,10 +13,11 @@ use std::{
 use assert_matches::assert_matches;
 use bytes::BytesMut;
 use rustls::{
-    KeyLogFile,
     client::WebPkiServerVerifier,
+    enums::ApplicationProtocol,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
+use rustls_util::KeyLogFile;
 use tracing::{info_span, trace};
 
 use super::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -400,6 +401,7 @@ impl TestEndpoint {
 
                         self.conn_events.entry(ch).or_default().push_back(event);
                     }
+                    DatagramEvent::IncomingData(_) => {}
                     DatagramEvent::Response(transmit) => {
                         let size = transmit.size;
                         self.outbound.extend(split_transmit(transmit, &buf[..size]));
@@ -625,6 +627,15 @@ pub(super) fn server_config() -> ServerConfig {
     config
 }
 
+/// A server that assumes a low-latency connection, so pacing doesn't spread out its first flight
+pub(super) fn server_config_with_low_initial_rtt() -> ServerConfig {
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
+    cfg.transport = Arc::new(transport);
+    cfg
+}
+
 pub(super) fn server_config_with_cert(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -665,7 +676,7 @@ fn server_crypto_inner(
 
     let mut config = QuicServerConfig::inner(vec![cert], key, Arc::new(test_provider())).unwrap();
     if let Some(alpn) = alpn {
-        config.alpn_protocols = alpn;
+        config.alpn_protocols = alpn.into_iter().map(ApplicationProtocol::from).collect();
     }
 
     config.try_into().unwrap()
@@ -679,6 +690,15 @@ pub(super) fn client_config_with_deterministic_pns() -> ClientConfig {
     let mut cfg = ClientConfig::new(Arc::new(client_crypto()));
     let mut transport = TransportConfig::default();
     transport.deterministic_packet_numbers(true);
+    cfg.transport = Arc::new(transport);
+    cfg
+}
+
+/// A client that assumes a low-latency connection, so pacing doesn't spread out its ClientHello
+pub(super) fn client_config_with_low_initial_rtt() -> ClientConfig {
+    let mut cfg = client_config();
+    let mut transport = TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
     cfg.transport = Arc::new(transport);
     cfg
 }
@@ -705,16 +725,13 @@ fn client_crypto_inner(
     }
 
     let provider = Arc::new(test_provider());
-    let mut inner = QuicClientConfig::inner(
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .unwrap(),
-        provider,
-    )
-    .unwrap();
+    let verifier = WebPkiServerVerifier::builder(Arc::new(roots), &provider)
+        .build()
+        .unwrap();
+    let mut inner = QuicClientConfig::inner(Arc::new(verifier), provider).unwrap();
     inner.key_log = Arc::new(KeyLogFile::new());
     if let Some(alpn) = alpn {
-        inner.alpn_protocols = alpn;
+        inner.alpn_protocols = alpn.into_iter().map(ApplicationProtocol::from).collect();
     }
 
     inner.try_into().unwrap()
