@@ -369,12 +369,33 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+    pub fn received_stop_sending(
+        &mut self,
+        id: StreamId,
+        error_code: VarInt,
+    ) -> Result<(), TransportError> {
+        if id.initiator() != self.side {
+            if id.dir() == Dir::Uni {
+                debug!("got STOP_SENDING on recv-only {}", id);
+                return Err(TransportError::STREAM_STATE_ERROR(
+                    "STOP_SENDING on recv-only stream",
+                ));
+            }
+            let limit = self.max_remote[id.dir() as usize];
+            if id.index() >= limit {
+                return Err(TransportError::STREAM_LIMIT_ERROR(""));
+            }
+        } else if self.is_local_unopened(id) {
+            return Err(TransportError::STREAM_STATE_ERROR(
+                "STOP_SENDING on unopened stream",
+            ));
+        }
+
         self.insert_remote(id);
 
         let max_send_data = self.max_send_data(id);
         let Some(stream_opt) = self.send.get_mut(&id) else {
-            return;
+            return Ok(());
         };
         let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
@@ -382,6 +403,7 @@ impl StreamsState {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
         }
+        Ok(())
     }
 
     pub(crate) fn reset_acked(&mut self, id: StreamId) {
@@ -1591,7 +1613,7 @@ mod tests {
         };
 
         let error_code = 0u32.into();
-        stream.state.received_stop_sending(id, error_code);
+        stream.state.received_stop_sending(id, error_code).unwrap();
         assert!(
             stream
                 .state
@@ -1606,7 +1628,7 @@ mod tests {
         assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
 
         // A duplicate frame is a no-op
-        stream.state.received_stop_sending(id, error_code);
+        stream.state.received_stop_sending(id, error_code).unwrap();
         assert!(stream.state.events.is_empty());
     }
 
@@ -2638,6 +2660,52 @@ mod tests {
             Err(TransportErrorCode::STREAM_LIMIT_ERROR),
             "next_remote is now {}",
             server.next_remote[Dir::Bi as usize]
+        );
+    }
+
+    #[test]
+    fn stop_sending_over_stream_limit() {
+        let mut server = make(Side::Server);
+        // The limit is 128 streams, so the client may open the streams 0 to 127.
+        let id = StreamId::new(Side::Client, Dir::Bi, 1 << 40);
+        let result = server.received_stop_sending(id, 0u32.into());
+        assert_eq!(
+            result.map_err(|e| e.code),
+            Err(TransportErrorCode::STREAM_LIMIT_ERROR)
+        );
+        assert_eq!(server.next_remote[Dir::Bi as usize], 0);
+        assert!(!server.send.contains_key(&id));
+    }
+
+    #[test]
+    fn stop_sending_opens_remote_bidi_stream() {
+        let mut server = make(Side::Server);
+        let id = StreamId::new(Side::Client, Dir::Bi, 0);
+        let error_code = 5u32.into();
+        server.received_stop_sending(id, error_code).unwrap();
+        assert_eq!(server.next_remote[Dir::Bi as usize], 1);
+        assert!(
+            server
+                .events
+                .contains(&StreamEvent::Stopped { id, error_code })
+        );
+    }
+
+    #[test]
+    fn stop_sending_rejects_invalid_stream_state() {
+        let mut server = make(Side::Server);
+        let recv_only = StreamId::new(Side::Client, Dir::Uni, 0);
+        let result = server.received_stop_sending(recv_only, 0u32.into());
+        assert_eq!(
+            result.map_err(|e| e.code),
+            Err(TransportErrorCode::STREAM_STATE_ERROR)
+        );
+
+        let local_unopened = StreamId::new(Side::Server, Dir::Bi, 0);
+        let result = server.received_stop_sending(local_unopened, 0u32.into());
+        assert_eq!(
+            result.map_err(|e| e.code),
+            Err(TransportErrorCode::STREAM_STATE_ERROR)
         );
     }
 }
