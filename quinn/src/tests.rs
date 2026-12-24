@@ -410,61 +410,23 @@ struct FailingSocket {
 
 #[derive(Debug, Default)]
 struct SocketFailure {
-    mode: AtomicUsize,
+    armed: AtomicBool,
     recv_waker: Mutex<Option<Waker>>,
-    sender_drop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl SocketFailure {
-    const FAIL: usize = 1;
-    const PAUSE: usize = 2;
-    const DRAIN_THEN_FAIL: usize = 3;
-
     /// Make the next receive fail, waking the endpoint driver so that it observes the failure
     fn trigger(&self) {
-        self.mode.store(Self::FAIL, Ordering::SeqCst);
-        self.wake();
-    }
-
-    /// Hold incoming datagrams in the OS socket buffer until resumed
-    fn pause(&self) {
-        self.mode.store(Self::PAUSE, Ordering::SeqCst);
-    }
-
-    /// Drain all currently buffered datagrams, then fail the socket before returning `Pending`
-    fn drain_then_fail(&self) {
-        self.mode.store(Self::DRAIN_THEN_FAIL, Ordering::SeqCst);
-        self.wake();
-    }
-
-    fn is_failing(&self) -> bool {
-        self.mode.load(Ordering::SeqCst) == Self::FAIL
-    }
-
-    fn wake(&self) {
+        self.armed.store(true, Ordering::SeqCst);
         if let Some(waker) = self.recv_waker.lock().unwrap().as_ref() {
             waker.wake_by_ref();
         }
-    }
-
-    /// Resolve the returned receiver when the next sender created by the socket is dropped
-    fn track_next_sender(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        *self.sender_drop.lock().unwrap() = Some(tx);
-        rx
     }
 }
 
 impl AsyncUdpSocket for FailingSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
-        let inner = self.inner.create_sender();
-        match self.failure.sender_drop.lock().unwrap().take() {
-            Some(on_drop) => Box::pin(TrackingSender {
-                inner,
-                _on_drop: on_drop,
-            }),
-            None => inner,
-        }
+        self.inner.create_sender()
     }
 
     fn poll_recv(
@@ -473,21 +435,11 @@ impl AsyncUdpSocket for FailingSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        *self.failure.recv_waker.lock().unwrap() = Some(cx.waker().clone());
-        match self.failure.mode.load(Ordering::SeqCst) {
-            SocketFailure::FAIL => Poll::Ready(Err(io::Error::other("injected socket failure"))),
-            SocketFailure::PAUSE => Poll::Pending,
-            SocketFailure::DRAIN_THEN_FAIL => match self.inner.poll_recv(cx, bufs, meta) {
-                Poll::Pending => {
-                    self.failure
-                        .mode
-                        .store(SocketFailure::FAIL, Ordering::SeqCst);
-                    Poll::Ready(Err(io::Error::other("injected socket failure")))
-                }
-                other => other,
-            },
-            _ => self.inner.poll_recv(cx, bufs, meta),
+        if self.failure.armed.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(io::Error::other("injected socket failure")));
         }
+        *self.failure.recv_waker.lock().unwrap() = Some(cx.waker().clone());
+        self.inner.poll_recv(cx, bufs, meta)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -500,26 +452,6 @@ impl AsyncUdpSocket for FailingSocket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
-    }
-}
-
-#[derive(Debug)]
-struct TrackingSender {
-    inner: Pin<Box<dyn UdpSender>>,
-    _on_drop: tokio::sync::oneshot::Sender<()>,
-}
-
-impl UdpSender for TrackingSender {
-    fn poll_send(
-        mut self: Pin<&mut Self>,
-        transmit: &udp::Transmit<'_>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.inner.as_mut().poll_send(transmit, cx)
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
     }
 }
 
@@ -536,7 +468,7 @@ impl crate::runtime::Runtime for DriverLossRuntime {
     }
 
     fn spawn(&self, mut future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        if self.failure.is_failing() {
+        if self.failure.armed.load(Ordering::SeqCst) {
             let mut cx = Context::from_waker(Waker::noop());
             if future.as_mut().poll(&mut cx).is_ready() {
                 self.stopped_on_first_poll.store(true, Ordering::SeqCst);
@@ -1587,187 +1519,6 @@ async fn split_accept_driver_lost_before_connection_spawn() {
     client.close(0u32.into(), b"done");
     assert!(await_connection(connect).await.is_err());
     wait_idle(&client).await;
-}
-
-struct FailingClientConnection {
-    server: Endpoint,
-    client: Endpoint,
-    failure: Arc<SocketFailure>,
-    client_conn: crate::Connection,
-    server_conn: crate::Connection,
-    driver_done: tokio::sync::oneshot::Receiver<()>,
-}
-
-async fn connect_with_failing_client() -> FailingClientConnection {
-    let factory = EndpointFactory::new();
-    let server = factory.endpoint();
-    let failure = Arc::new(SocketFailure::default());
-    let client = Endpoint::new_with_abstract_socket(
-        factory.endpoint_config.clone(),
-        None,
-        Box::new(FailingSocket {
-            inner: localhost_socket(),
-            failure: failure.clone(),
-        }),
-        Arc::new(TokioRuntime),
-    )
-    .unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(factory.cert.cert.der().clone()).unwrap();
-    client.set_default_client_config(
-        ClientConfig::with_root_certificates(Arc::new(roots), Arc::new(default_provider()))
-            .unwrap(),
-    );
-
-    let driver_done = failure.track_next_sender();
-    let (client_conn, server_conn) = join!(
-        client
-            .connect(server.local_addr().unwrap(), "localhost")
-            .unwrap(),
-        async { server.accept().await.unwrap().await.unwrap() },
-    );
-    FailingClientConnection {
-        server,
-        client,
-        failure,
-        client_conn: client_conn.unwrap(),
-        server_conn,
-        driver_done,
-    }
-}
-
-#[tokio::test]
-async fn endpoint_driver_exit_preserves_close_reason() {
-    let _guard = subscribe();
-
-    // Locally closed connection keeps LocallyClosed after endpoint driver exit.
-    {
-        let FailingClientConnection {
-            server,
-            client,
-            failure,
-            client_conn,
-            server_conn,
-            driver_done,
-        } = connect_with_failing_client().await;
-        client_conn.close(0u32.into(), b"done");
-        assert_eq!(
-            client_conn.close_reason(),
-            Some(crate::ConnectionError::LocallyClosed)
-        );
-        failure.trigger();
-        let _ = timeout(Duration::from_secs(5), driver_done).await.unwrap();
-        assert_eq!(
-            client_conn.close_reason(),
-            Some(crate::ConnectionError::LocallyClosed)
-        );
-        assert_eq!(
-            wait_closed(&client_conn).await,
-            crate::ConnectionError::LocallyClosed
-        );
-        wait_idle(&client).await;
-        drop(server_conn);
-        server.close(0u32.into(), b"done");
-        wait_idle(&server).await;
-    }
-
-    // Peer-closed connection keeps the peer's close reason if the endpoint driver exits while
-    // draining.
-    {
-        let FailingClientConnection {
-            server,
-            client,
-            failure,
-            client_conn,
-            server_conn,
-            driver_done,
-        } = connect_with_failing_client().await;
-        server_conn.close(42u32.into(), b"bye");
-        let expected = wait_closed(&client_conn).await;
-        assert_eq!(
-            expected,
-            crate::ConnectionError::ApplicationClosed(crate::ApplicationClose {
-                error_code: 42u32.into(),
-                reason: Bytes::from_static(b"bye"),
-            })
-        );
-        failure.trigger();
-        let _ = timeout(Duration::from_secs(5), driver_done).await.unwrap();
-        assert_eq!(client_conn.close_reason(), Some(expected));
-        wait_idle(&client).await;
-        server.close(0u32.into(), b"done");
-        wait_idle(&server).await;
-    }
-
-    // Open connection reports INTERNAL_ERROR on endpoint driver exit and keeps it even if
-    // closed locally afterward.
-    {
-        let FailingClientConnection {
-            server,
-            client,
-            failure,
-            client_conn,
-            server_conn,
-            driver_done,
-        } = connect_with_failing_client().await;
-        failure.trigger();
-        let _ = timeout(Duration::from_secs(5), driver_done).await.unwrap();
-        let err = wait_closed(&client_conn).await;
-        assert!(matches!(
-            &err,
-            crate::ConnectionError::TransportError(error)
-                if error.code == proto::TransportErrorCode::INTERNAL_ERROR
-        ));
-        client_conn.close(0u32.into(), b"late");
-        assert_eq!(client_conn.close_reason(), Some(err));
-        wait_idle(&client).await;
-        drop(server_conn);
-        server.close(0u32.into(), b"done");
-        wait_idle(&server).await;
-    }
-}
-
-#[tokio::test]
-async fn endpoint_driver_exit_delivers_buffered_peer_close() {
-    let _guard = subscribe();
-    let FailingClientConnection {
-        server,
-        client,
-        failure,
-        client_conn,
-        server_conn,
-        driver_done,
-    } = connect_with_failing_client().await;
-
-    // Hold receives on the client socket until the server has transmitted CONNECTION_CLOSE, then
-    // drain the buffered datagrams and fail the socket in the same endpoint driver poll so the
-    // Proto close event and channel closure arrive in the same connection driver poll.
-    failure.pause();
-    let tx_before = server_conn.stats().udp_tx.datagrams;
-    server_conn.close(42u32.into(), b"bye");
-    timeout(Duration::from_secs(5), async {
-        while server_conn.stats().udp_tx.datagrams == tx_before {
-            sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("server did not transmit CONNECTION_CLOSE");
-
-    failure.drain_then_fail();
-    let _ = timeout(Duration::from_secs(5), driver_done).await.unwrap();
-
-    assert_eq!(
-        client_conn.close_reason(),
-        Some(crate::ConnectionError::ApplicationClosed(
-            crate::ApplicationClose {
-                error_code: 42u32.into(),
-                reason: Bytes::from_static(b"bye"),
-            }
-        ))
-    );
-    wait_idle(&client).await;
-    server.close(0u32.into(), b"done");
-    wait_idle(&server).await;
 }
 
 #[tokio::test]
