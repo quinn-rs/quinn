@@ -173,6 +173,14 @@ impl PathData {
         self.mtud.current_mtu()
     }
 
+    /// Whether the congestion controller reports being in slow start
+    pub(super) fn in_slow_start(&self) -> bool {
+        let metrics = self.congestion.metrics();
+        metrics
+            .ssthresh
+            .is_some_and(|ssthresh| metrics.congestion_window < ssthresh)
+    }
+
     /// Account for transmission of `packet` with number `pn` in `space`
     pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut PacketSpace) {
         self.in_flight.insert(&packet);
@@ -496,7 +504,7 @@ mod tests {
         for _ in 0..1000 {
             if path
                 .pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                .delay(path.rtt.get(), mtu.into(), mtu, window, false, now)
                 .is_some()
             {
                 break;
@@ -505,7 +513,7 @@ mod tests {
         }
         assert!(
             path.pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                .delay(path.rtt.get(), mtu.into(), mtu, window, false, now)
                 .is_some()
         );
 
@@ -517,6 +525,7 @@ mod tests {
                 path.current_mtu().into(),
                 path.current_mtu(),
                 path.congestion.window(),
+                false,
                 now
             ),
             None
