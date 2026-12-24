@@ -209,11 +209,24 @@ impl StreamsState {
         }
         self.received_max_data(params.initial_max_data);
         for (&id, slot) in self.send.iter_mut() {
-            if id.initiator() != self.side
-                && id.dir() == Dir::Bi
-                && let Some(s) = slot.as_mut()
-            {
-                s.max_data = params.initial_max_stream_data_bidi_local.into();
+            let Some(s) = slot.as_mut() else {
+                continue;
+            };
+            if id.initiator() != self.side {
+                if id.dir() == Dir::Bi {
+                    s.max_data = params.initial_max_stream_data_bidi_local.into();
+                }
+                continue;
+            }
+            // Streams opened during 0-RTT were created with the remembered limits, which the server
+            // may have raised since.
+            let limit = match id.dir() {
+                Dir::Uni => params.initial_max_stream_data_uni,
+                Dir::Bi => params.initial_max_stream_data_bidi_remote,
+            };
+            if s.increase_max_data(limit.into()) && !s.connection_blocked {
+                s.connection_blocked = true;
+                self.connection_blocked.push(id);
             }
         }
     }
@@ -251,6 +264,8 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
+        // The remembered limit no longer applies. The new one is set by `set_params`.
+        self.max_data = 0;
         self.buffered_data = 0;
         self.connection_blocked.clear();
         self.data_blocked_limit = None;
