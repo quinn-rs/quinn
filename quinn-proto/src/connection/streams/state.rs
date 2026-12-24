@@ -264,6 +264,8 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
+        // The remembered limit no longer applies. The new one is set by `set_params`.
+        self.max_data = 0;
         self.buffered_data = 0;
         self.connection_blocked.clear();
         self.data_blocked_limit = None;

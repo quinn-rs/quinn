@@ -6127,3 +6127,20 @@ fn accepted_0rtt_raises_stream_limits() {
         assert_eq!(pair.client_send(client_ch, s).write(&[0; 5000]), Ok(4000));
     }
 }
+
+#[test]
+fn rejected_0rtt_lowers_connection_limit() {
+    let _guard = subscribe();
+    let mut before = TransportConfig::default();
+    before.receive_window(5000u32.into());
+    let mut after = TransportConfig::default();
+    after.receive_window(1000u32.into());
+    let (mut pair, client_ch) = resume_with_transport(before, after, true);
+    pair.drive();
+    assert!(!pair.client_conn_mut(client_ch).accepted_0rtt());
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&[0; 5000]), Ok(1000));
+    pair.drive();
+    assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
