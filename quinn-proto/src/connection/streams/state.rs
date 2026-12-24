@@ -97,8 +97,9 @@ pub struct StreamsState {
     pub(super) next_reported_remote: [u64; 2],
     /// Number of outbound streams
     ///
-    /// This differs from `self.send.len()` in that it does not include streams that the peer is
-    /// permitted to open but which have not yet been opened.
+    /// Counts the send halves of streams opened locally or returned by `accept`. This differs from
+    /// `self.send.len()` in that it does not include the send halves of streams the peer has
+    /// opened but `accept` has not returned yet.
     pub(super) send_streams: usize,
     /// Streams with outgoing data queued, sorted by priority
     pub(super) pending: PendingStreamsQueue,
@@ -1030,7 +1031,11 @@ impl StreamsState {
                 self.ensure_remote_streams(id.dir());
             }
         }
-        if half == StreamHalf::Send {
+        // Only streams opened locally or already accepted are counted in `send_streams`
+        if half == StreamHalf::Send
+            && (id.initiator() == self.side
+                || id.index() < self.next_reported_remote[id.dir() as usize])
+        {
             self.send_streams -= 1;
         }
     }
@@ -2639,5 +2644,141 @@ mod tests {
             "next_remote is now {}",
             server.next_remote[Dir::Bi as usize]
         );
+    }
+
+    #[test]
+    fn finish_before_accept() {
+        let mut server = make(Side::Server);
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = StreamId::new(Side::Client, Dir::Bi, 0);
+        let _ = server
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[1; 4]),
+                },
+                4,
+            )
+            .unwrap();
+        assert_eq!(server.send_streams, 0);
+        SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .finish()
+        .unwrap();
+        let mut buf = Vec::new();
+        for meta in server.write_stream_frames(&mut buf, 1000, true) {
+            server.received_ack_of(meta);
+        }
+        assert_eq!(server.send_streams, 0);
+
+        // The send half is gone, so accepting the stream must not count it
+        let accepted = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .accept(Dir::Bi);
+        assert_eq!(accepted, Some(id));
+        assert_eq!(server.send_streams, 0);
+    }
+
+    /// Pins behaviour the fix must keep: a stream freed after `accept` is subtracted from the count
+    #[test]
+    fn finish_after_accept() {
+        let mut server = make(Side::Server);
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let first = StreamId::new(Side::Client, Dir::Bi, 0);
+        let second = StreamId::new(Side::Client, Dir::Bi, 1);
+        let _ = server
+            .received(
+                frame::Stream {
+                    id: second,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[1; 4]),
+                },
+                4,
+            )
+            .unwrap();
+        let accept = |server: &mut StreamsState| {
+            Streams {
+                state: server,
+                conn_state: &state,
+            }
+            .accept(Dir::Bi)
+        };
+        assert_eq!(accept(&mut server), Some(first));
+        assert_eq!(server.send_streams, 1);
+
+        // The second stream is not accepted yet, so its send half is not in the count
+        SendStream {
+            id: second,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .finish()
+        .unwrap();
+        let mut buf = Vec::new();
+        for meta in server.write_stream_frames(&mut buf, 1000, true) {
+            server.received_ack_of(meta);
+        }
+        assert_eq!(server.send_streams, 1);
+
+        SendStream {
+            id: first,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .finish()
+        .unwrap();
+        buf.clear();
+        for meta in server.write_stream_frames(&mut buf, 1000, true) {
+            server.received_ack_of(meta);
+        }
+        assert_eq!(server.send_streams, 0);
+
+        assert_eq!(accept(&mut server), Some(second));
+        assert_eq!(server.send_streams, 0);
+    }
+
+    #[test]
+    fn reset_on_stopped_before_accept() {
+        let mut server = make(Side::Server);
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = StreamId::new(Side::Client, Dir::Bi, 0);
+        // A STOP_SENDING alone opens the stream: the `Stopped` event gives the id, not `accept`
+        server.received_stop_sending(id, 0u32.into());
+        let mut stopped = None;
+        while let Some(event) = server.poll() {
+            if let StreamEvent::Stopped { id, error_code } = event {
+                stopped = Some((id, error_code));
+            }
+        }
+        let (id, code) = stopped.expect("a Stopped event");
+        SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .reset(code)
+        .unwrap();
+        server.reset_acked(id);
+        assert_eq!(server.send_streams, 0);
+
+        let accepted = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .accept(Dir::Bi);
+        assert_eq!(accepted, Some(id));
+        assert_eq!(server.send_streams, 0);
     }
 }
