@@ -6144,3 +6144,27 @@ fn rejected_0rtt_lowers_connection_limit() {
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
+
+#[test]
+fn rejected_0rtt_drops_oversized_datagrams() {
+    let _guard = subscribe();
+    for window in [None, Some(100)] {
+        let mut after = TransportConfig::default();
+        after.datagram_receive_buffer_size(window);
+        let (mut pair, client_ch) = resume_with_transport(TransportConfig::default(), after, true);
+
+        // More than the initial congestion window, so that some are still queued
+        for _ in 0..50 {
+            pair.client_datagrams(client_ch)
+                .send(vec![0; 1000].into(), false)
+                .unwrap();
+        }
+        pair.drive();
+        assert!(!pair.client_conn_mut(client_ch).accepted_0rtt());
+        assert!(!pair.client_conn_mut(client_ch).is_closed());
+        assert_eq!(
+            pair.client_datagrams(client_ch).send_buffer_space(),
+            TransportConfig::default().datagram_send_buffer_size - size_of::<Datagram>()
+        );
+    }
+}

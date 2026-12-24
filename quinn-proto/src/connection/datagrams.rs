@@ -52,14 +52,17 @@ impl Datagrams<'_> {
         Ok(())
     }
 
-    /// Discard queued datagrams that no longer fit the active path, waking blocked senders.
+    /// Discard queued datagrams that no longer fit the active path or the peer's limit, waking blocked
+    /// senders.
     pub(super) fn drop_oversized(&mut self) {
-        let Some(max_datagram_size) = self.max_size() else {
-            return;
+        let max_size = self.max_size();
+        let state = &mut self.conn.datagrams;
+        let dropped = match max_size {
+            Some(max) => state.drop_oversized(max),
+            // The peer doesn't accept datagrams at all
+            None => state.clear_outgoing(),
         };
-        if !self.conn.datagrams.drop_oversized(max_datagram_size)
-            || !self.conn.datagrams.send_blocked
-        {
+        if !dropped || !state.send_blocked {
             return;
         }
 
@@ -188,6 +191,15 @@ impl DatagramState {
             }
             result
         });
+        dropped_any
+    }
+
+    /// Discard all outgoing datagrams
+    ///
+    /// Returns whether any datagrams were dropped.
+    fn clear_outgoing(&mut self) -> bool {
+        let dropped_any = !self.outgoing.is_empty();
+        self.outgoing = DatagramBuffer::default();
         dropped_any
     }
 

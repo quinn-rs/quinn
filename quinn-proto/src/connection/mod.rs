@@ -2801,6 +2801,10 @@ impl Connection {
                             .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
                     }
                     self.handle_peer_params(params)?;
+                    if self.has_0rtt() && !self.accepted_0rtt {
+                        // Datagrams queued during 0-RTT were checked against the remembered limit
+                        self.datagrams().drop_oversized();
+                    }
                     self.issue_first_cids(now);
                 } else {
                     // Server-only
