@@ -6060,3 +6060,70 @@ fn client_config_with_split_client_hello() -> ClientConfig {
         .collect();
     ClientConfig::new(Arc::new(client_crypto_with_alpn(alpn)))
 }
+
+/// Reconnect with 0-RTT after changing the server's transport config from `before` to `after`
+fn resume_with_transport(
+    before: TransportConfig,
+    after: TransportConfig,
+    reject: bool,
+) -> (Pair, ConnectionHandle) {
+    let server_crypto: Arc<dyn crypto::ServerConfig> =
+        Arc::new(server_crypto_with_alpn(vec!["foo".into(), "bar".into()]));
+    let server_config = |transport| {
+        let mut config = ServerConfig::with_crypto(server_crypto.clone());
+        config.transport = Arc::new(transport);
+        config
+    };
+    let mut pair = Pair::new(Default::default(), server_config(before));
+    let mut client_crypto = Arc::new(client_crypto_with_alpn(vec!["foo".into()]));
+    let client_ch = pair.begin_connect(ClientConfig::new(client_crypto.clone()));
+    pair.drive();
+    pair.server.assert_accept();
+    pair.client
+        .connections
+        .get_mut(&client_ch)
+        .unwrap()
+        .close(pair.time, VarInt(0), [][..].into());
+    pair.drive();
+    pair.client.connections.clear();
+    pair.server.connections.clear();
+
+    pair.server
+        .set_server_config(Some(Arc::new(server_config(after))));
+    if reject {
+        // Changing the ALPN makes the server refuse early data
+        let this = Arc::get_mut(&mut client_crypto).unwrap();
+        Arc::get_mut(&mut this.inner).unwrap().alpn_protocols = vec!["bar".into()];
+    }
+    let client_ch = pair.begin_connect(ClientConfig::new(client_crypto));
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    (pair, client_ch)
+}
+
+#[test]
+fn accepted_0rtt_raises_stream_limits() {
+    let _guard = subscribe();
+    for dir in Dir::iter() {
+        let mut before = TransportConfig::default();
+        before.stream_receive_window(1000u32.into());
+        let mut after = TransportConfig::default();
+        after.stream_receive_window(5000u32.into());
+        let (mut pair, client_ch) = resume_with_transport(before, after, false);
+
+        let s = pair.client_streams(client_ch).open(dir).unwrap();
+        assert_eq!(pair.client_send(client_ch, s).write(&[0; 5000]), Ok(1000));
+        assert_eq!(
+            pair.client_send(client_ch, s).write(&[0; 4000]),
+            Err(WriteError::Blocked)
+        );
+        pair.drive();
+        assert!(pair.client_conn_mut(client_ch).accepted_0rtt());
+
+        let mut writable = false;
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            writable |= matches!(event, Event::Stream(StreamEvent::Writable { id }) if id == s);
+        }
+        assert!(writable);
+        assert_eq!(pair.client_send(client_ch, s).write(&[0; 5000]), Ok(4000));
+    }
+}
