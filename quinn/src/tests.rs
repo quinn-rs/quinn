@@ -1522,6 +1522,45 @@ async fn split_accept_driver_lost_before_connection_spawn() {
 }
 
 #[tokio::test]
+async fn split_accept_close_and_driver_lost_preserves_locally_closed() {
+    let _guard = subscribe();
+    let failure = Arc::new(SocketFailure::default());
+    let socket = Box::new(FailingSocket {
+        inner: localhost_socket(),
+        failure: failure.clone(),
+    });
+    let BlockedHandshake {
+        client,
+        server,
+        blocker,
+        release_guard: _release_guard,
+        accept,
+        connect,
+    } = blocked_handshake_with_socket(b"test", b"test", socket);
+
+    wait_for_blocked_handshake(blocker.clone()).await;
+    failure.trigger();
+    assert!(
+        timeout(Duration::from_secs(5), server.accept())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.close(0u32.into(), b"closing");
+
+    blocker.release();
+    assert_eq!(
+        await_connection(accept).await.unwrap_err(),
+        crate::ConnectionError::LocallyClosed
+    );
+    wait_idle(&server).await;
+
+    client.close(0u32.into(), b"done");
+    assert!(await_connection(connect).await.is_err());
+    wait_idle(&client).await;
+}
+
+#[tokio::test]
 async fn remote_address_monitoring() {
     let _guard = subscribe();
 

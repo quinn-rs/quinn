@@ -278,6 +278,7 @@ impl Future for ConnectionDriver {
         let _guard = self.span.enter();
 
         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+            conn.forward_app_events(&self.conn.shared);
             conn.terminate(e, &self.conn.shared);
             return Poll::Ready(Ok(()));
         }
@@ -1439,7 +1440,10 @@ impl State {
 
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
     fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
-        self.error = Some(reason.clone());
+        if self.error.is_some() {
+            return;
+        }
+        self.error = Some(reason);
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
         }
