@@ -67,11 +67,13 @@ impl<'a> Streams<'a> {
 
         let x = self.state.next_reported_remote[dir as usize];
         self.state.next_reported_remote[dir as usize] = x + 1;
-        if dir == Dir::Bi {
+        let id = StreamId::new(!self.state.side, dir, x);
+        // Skip a send half that was already freed before the stream was accepted
+        if dir == Dir::Bi && self.state.send.contains_key(&id) {
             self.state.send_streams += 1;
         }
 
-        Some(StreamId::new(!self.state.side, dir, x))
+        Some(id)
     }
 
     #[cfg(fuzzing)]
@@ -80,6 +82,9 @@ impl<'a> Streams<'a> {
     }
 
     /// The number of streams that may have unacknowledged data.
+    ///
+    /// Includes remotely initiated streams only once they have been accepted via
+    /// [`accept`](Self::accept).
     pub fn send_streams(&self) -> usize {
         self.state.send_streams
     }
