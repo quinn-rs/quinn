@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    task::{Context, Poll, Waker},
 };
 
 #[cfg(all(
@@ -684,24 +684,7 @@ fn respond(
     // lost due to congestion further along the link, which
     // similarly relies on peer retries for recovery.
 
-    // Copied from rust 1.85's std::task::Waker::noop() implementation for backwards compatibility
-    const NOOP: RawWaker = {
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(
-            // Cloning just returns a new no-op raw waker
-            |_| NOOP,
-            // `wake` does nothing
-            |_| {},
-            // `wake_by_ref` does nothing
-            |_| {},
-            // Dropping does nothing as we don't allocate anything
-            |_| {},
-        );
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    };
-    // SAFETY: Copied from rust stdlib, the NOOP waker is thread-safe and doesn't violate the RawWakerVTable contract,
-    // it doesn't access the data pointer at all.
-    let waker = unsafe { Waker::from_raw(NOOP) };
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     _ = sender.as_mut().poll_send(
         &udp_transmit(&transmit, &response_buffer[..transmit.size]),
         &mut cx,

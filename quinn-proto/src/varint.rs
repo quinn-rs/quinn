@@ -41,6 +41,7 @@ impl VarInt {
     /// # Safety
     ///
     /// `x` must be less than 2^62.
+    #[allow(unsafe_code)] // kept for API compatibility; the crate's only exception
     pub const unsafe fn from_u64_unchecked(x: u64) -> Self {
         Self(x)
     }
