@@ -576,19 +576,19 @@ impl State {
     fn drive_recv(&mut self, cx: &mut Context<'_>) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
+        let mut prev_keep_going = false;
         if let Some(socket) = &mut self.prev_socket {
-            // We don't care about the `PollProgress` from old sockets.
-            let poll_res = self.recv_state.poll_socket(
+            match self.recv_state.poll_socket(
                 cx,
                 &mut self.inner,
                 &mut **socket,
                 &mut self.sender,
                 &*self.runtime,
-            );
-            if poll_res.is_err() {
-                self.prev_socket = None;
+            ) {
+                Ok(poll_res) => prev_keep_going = poll_res.keep_going,
+                Err(_) => self.prev_socket = None,
             }
-        };
+        }
         let poll_res = self.recv_state.poll_socket(
             cx,
             &mut self.inner,
@@ -602,8 +602,9 @@ impl State {
             // Traffic has arrived on self.socket, therefore there is no need for the abandoned
             // one anymore. TODO: Account for multiple outgoing connections.
             self.prev_socket = None;
+            prev_keep_going = false;
         }
-        Ok(poll_res.keep_going)
+        Ok(poll_res.keep_going || prev_keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context<'_>, shared: &Shared) -> bool {
@@ -1048,6 +1049,7 @@ mod tests {
         net::UdpSocket,
         panic::{AssertUnwindSafe, catch_unwind},
         pin::pin,
+        task::Wake,
     };
 
     use udp::Transmit;
@@ -1125,6 +1127,134 @@ mod tests {
                 assert_eq!(progress.keep_going, keep_going);
                 assert!(!progress.received_connection_packet);
             }
+        }
+    }
+
+    #[test]
+    fn prev_socket_reschedules_driver_when_work_limited() {
+        let endpoint = EndpointRef::new(
+            Box::new(PendingSocket),
+            proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true),
+            false,
+            Arc::new(TokioRuntime),
+        );
+        // Keep a live handle so EndpointDriver does not exit while idle.
+        let _keep_alive = endpoint.clone();
+
+        let remaining = Arc::new(AtomicUsize::new(5));
+        {
+            let mut state = endpoint.state.lock().unwrap();
+            let now = Instant::now();
+            // Calibrate subsequent receive cycles to allow two work items each.
+            state.recv_state.recv_limiter.start_cycle(|| now);
+            state.recv_state.recv_limiter.record_work(2);
+            state
+                .recv_state
+                .recv_limiter
+                .finish_cycle(|| now + RECV_TIME_BOUND);
+            state.prev_socket = Some(Box::new(SharedErrorSocket {
+                error: io::ErrorKind::ConnectionReset.into(),
+                remaining: remaining.clone(),
+            }));
+        }
+
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut driver = pin!(EndpointDriver(endpoint.clone()));
+
+        for (expected_remaining, expected_wakes) in [(3, 1), (1, 1), (0, 0)] {
+            wakes.0.store(0, Ordering::SeqCst);
+            assert!(driver.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(remaining.load(Ordering::SeqCst), expected_remaining);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), expected_wakes);
+        }
+        assert!(endpoint.state.lock().unwrap().prev_socket.is_some());
+
+        // A fatal error on prev_socket drops it and does not reschedule the driver.
+        endpoint.state.lock().unwrap().prev_socket = Some(Box::new(ErrorSocket {
+            error: io::ErrorKind::Other.into(),
+            remaining: 1,
+        }));
+        wakes.0.store(0, Ordering::SeqCst);
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert!(endpoint.state.lock().unwrap().prev_socket.is_none());
+    }
+
+    #[derive(Debug)]
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct PendingSocket;
+
+    impl AsyncUdpSocket for PendingSocket {
+        fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+            Box::pin(UnusedSender)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    #[derive(Debug)]
+    struct SharedErrorSocket {
+        error: io::Error,
+        remaining: Arc<AtomicUsize>,
+    }
+
+    impl AsyncUdpSocket for SharedErrorSocket {
+        fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+            Box::pin(UnusedSender)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            loop {
+                let remaining = self.remaining.load(Ordering::SeqCst);
+                let Some(next) = remaining.checked_sub(1) else {
+                    return Poll::Pending;
+                };
+                if self
+                    .remaining
+                    .compare_exchange(remaining, next, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            Poll::Ready(Err(match self.error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => self.error.kind().into(),
+            }))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
         }
     }
 
