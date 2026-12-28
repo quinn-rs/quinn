@@ -5,12 +5,12 @@ use std::{io, sync::Mutex, time::Instant};
 #[cfg(feature = "qlog")]
 use qlog::streamer::QlogStreamer;
 
-#[cfg(feature = "qlog")]
-use crate::QlogStream;
 use crate::{
     Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, VarIntBoundsExceeded, congestion,
     connection::qlog::QlogSink,
 };
+#[cfg(feature = "qlog")]
+use crate::{QlogStream, Side};
 
 /// Parameters governing the core QUIC state machine
 ///
@@ -573,6 +573,7 @@ pub struct QlogConfig {
     title: Option<String>,
     description: Option<String>,
     start_time: Instant,
+    vantage_point: Option<Side>,
 }
 
 #[cfg(feature = "qlog")]
@@ -601,6 +602,14 @@ impl QlogConfig {
         self
     }
 
+    /// Which side of the connection the qlog capture is recorded from.
+    ///
+    /// Defaults to `None`, recorded as unknown
+    pub fn vantage_point(&mut self, vantage_point: Option<Side>) -> &mut Self {
+        self.vantage_point = vantage_point;
+        self
+    }
+
     /// Construct the [`QlogStream`] described by this configuration
     pub fn into_stream(self) -> Option<QlogStream> {
         use tracing::warn;
@@ -612,7 +621,11 @@ impl QlogConfig {
             None,
             Some(qlog::VantagePoint {
                 name: None,
-                ty: qlog::VantagePointType::Unknown,
+                ty: match self.vantage_point {
+                    Some(Side::Client) => qlog::VantagePointType::Client,
+                    Some(Side::Server) => qlog::VantagePointType::Server,
+                    None => qlog::VantagePointType::Unknown,
+                },
                 flow: None,
             }),
             vec![],
@@ -647,6 +660,7 @@ impl Default for QlogConfig {
             title: None,
             description: None,
             start_time: Instant::now(),
+            vantage_point: None,
         }
     }
 }

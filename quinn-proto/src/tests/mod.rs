@@ -5936,6 +5936,28 @@ fn qlog_packet_lost_trigger() {
     );
 }
 
+#[cfg(feature = "qlog")]
+#[test]
+fn qlog_vantage_point() {
+    let header_for = |side: Option<Side>| {
+        let qlog = SharedBuffer::default();
+        let mut qlog_config = QlogConfig::default();
+        qlog_config.writer(Box::new(qlog.clone()));
+
+        // Leve setter uncalled for `None` to test default
+        if side.is_some() {
+            qlog_config.vantage_point(side);
+        }
+
+        let _stream = qlog_config.into_stream().unwrap();
+        String::from_utf8(qlog.0.lock().unwrap().clone()).unwrap()
+    };
+
+    assert!(header_for(None).contains(r#""vantage_point":{"type":"unknown"}"#));
+    assert!(header_for(Some(Side::Client)).contains(r#""vantage_point":{"type":"client"}"#));
+    assert!(header_for(Some(Side::Server)).contains(r#""vantage_point":{"type":"server"}"#));
+}
+
 #[test]
 fn late_ack_only_packet_is_not_a_spurious_congestion_event() {
     let _guard = subscribe();
