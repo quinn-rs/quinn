@@ -25,6 +25,12 @@ pub(super) struct Assembler {
     end: u64,
 }
 
+/// How much of the chunk queue is kept for the next stream
+///
+/// Finished streams are pooled for the life of the connection. This is enough for most short
+/// streams to reuse the queue, without keeping the largest one that any stream ever needed.
+const MAX_IDLE_CHUNKS: usize = 32;
+
 impl Assembler {
     pub(super) fn new() -> Self {
         Self::default()
@@ -32,10 +38,11 @@ impl Assembler {
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
-        let old_data = mem::take(&mut self.data);
+        let mut old_data = mem::take(&mut self.data);
+        old_data.clear();
+        old_data.shrink_to(MAX_IDLE_CHUNKS);
         *self = Self::default();
         self.data = old_data;
-        self.data.clear();
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {
@@ -403,6 +410,17 @@ mod test {
 
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn reinit_shrinks_large_queue() {
+        let mut x = Assembler::new();
+        for i in 0..1000 {
+            x.insert(i, Bytes::from_static(b"a"), 1).unwrap();
+        }
+        assert!(x.data.capacity() >= 1000);
+        x.reinit();
+        assert!(x.data.capacity() < 100);
+    }
 
     #[test]
     fn assemble_ordered() {
