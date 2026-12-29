@@ -3417,6 +3417,52 @@ fn congested_tail_loss() {
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
+// Ensure a local address change recovers from an outage on the old path without waiting for a PTO
+// that was backed off, even when the congestion window is full
+#[test]
+fn local_address_change_after_outage() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Fill the congestion window, then lose everything until the PTO has backed off
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    let outage_start = pair.time;
+    while pair.time - outage_start < Duration::from_secs(2) {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().unwrap();
+    }
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let backed_off = pair.client.next_wakeup().unwrap() - pair.time;
+    assert!(backed_off > Duration::from_secs(1));
+
+    // Probes are sent right away
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty());
+
+    // If they are lost as well, the next ones follow without the previous backoff
+    pair.server.inbound.clear();
+    let changed_at = pair.time;
+    while pair.server.inbound.is_empty() {
+        pair.time = pair.client.next_wakeup().unwrap();
+        pair.drive_client();
+    }
+    assert!(pair.time - changed_at < backed_off / 4);
+
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
+    );
+}
+
 // Send a tail-loss probe when GSO segment_size is less than INITIAL_MTU
 #[test]
 fn tail_loss_small_segment_size() {

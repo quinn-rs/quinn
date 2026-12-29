@@ -3313,6 +3313,11 @@ impl Connection {
     pub fn local_address_changed(&mut self) {
         self.update_rem_cid();
         self.ping();
+        // Earlier probes were lost on the old path, so don't keep backing off. Queue new probes
+        // right away, since the congestion window may be full of packets lost on the old path.
+        self.pto_count = 0;
+        let space = &mut self.spaces[self.highest_space];
+        space.loss_probes = Ord::max(space.loss_probes, 2);
     }
 
     /// Switch to a previously unused remote connection ID, if possible
