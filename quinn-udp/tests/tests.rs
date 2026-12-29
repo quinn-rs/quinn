@@ -332,6 +332,54 @@ fn gro_ecn() {
     }
 }
 
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn gro_ecn_with_extra_recv_option() {
+    for (localhost, level, option) in [
+        (
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            libc::IPPROTO_IP,
+            libc::IP_RECVTTL,
+        ),
+        (
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_RECVHOPLIMIT,
+        ),
+    ] {
+        let send = UdpSocket::bind((localhost, 0)).unwrap();
+        let recv = UdpSocket::bind((localhost, 0)).unwrap();
+        let enable: libc::c_int = 1;
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&recv),
+                level,
+                option,
+                &enable as *const libc::c_int as *const libc::c_void,
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let max_segments = UdpSocketState::new((&send).into())
+            .unwrap()
+            .max_gso_segments();
+        let dst_addr = recv.local_addr().unwrap();
+        const SEGMENT_SIZE: usize = 128;
+        let msg = vec![0xAB; SEGMENT_SIZE * max_segments];
+        test_send_recv(
+            &send.into(),
+            &recv.into(),
+            Transmit {
+                destination: dst_addr,
+                ecn: Some(EcnCodepoint::Ect0),
+                contents: &msg,
+                segment_size: Some(SEGMENT_SIZE),
+                src_ip: None,
+            },
+        );
+    }
+}
+
 /// A single datagram larger than the segment size used to probe for GSO support must be
 /// delivered as one datagram. The probe must not leave segmentation enabled on the socket.
 #[test]

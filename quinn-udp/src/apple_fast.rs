@@ -33,7 +33,7 @@ fn send_via_sendmsg_x(
 ) -> io::Result<()> {
     let mut hdrs = unsafe { mem::zeroed::<[msghdr_x; BATCH_SIZE]>() };
     let mut iovs = unsafe { mem::zeroed::<[libc::iovec; BATCH_SIZE]>() };
-    let mut ctrls = [cmsg::Aligned([0u8; cmsg::LEN]); BATCH_SIZE];
+    let mut ctrls = [cmsg::Aligned([0u8; cmsg::SEND_LEN]); BATCH_SIZE];
     let addr = socket2::SockAddr::from(transmit.destination);
     let segment_size = transmit.segment_size.unwrap_or(transmit.contents.len());
     let mut cnt = 0;
@@ -76,7 +76,7 @@ fn prepare_msg_x(
     dst_addr: &socket2::SockAddr,
     hdr: &mut msghdr_x,
     iov: &mut libc::iovec,
-    ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
+    ctrl: &mut cmsg::Aligned<[u8; cmsg::SEND_LEN]>,
     #[allow(unused_variables)] encode_src_ip: bool,
     sendmsg_einval: bool,
 ) {
@@ -91,7 +91,7 @@ fn prepare_msg_x(
     hdr.msg_iovlen = 1;
 
     hdr.msg_control = ctrl.0.as_mut_ptr() as _;
-    hdr.msg_controllen = cmsg::LEN as _;
+    hdr.msg_controllen = cmsg::SEND_LEN as _;
     let mut encoder = unsafe { cmsg::Encoder::new(hdr) };
     let ecn = transmit.ecn.map_or(0, |x| x as libc::c_int);
     let is_ipv4 = transmit.destination.is_ipv4()
@@ -161,7 +161,7 @@ pub(crate) fn recv_via_recvmsg_x(
     // uninitialized memory, do not use `MaybeUninit` for `ctrls`, instead
     // initialize `ctrls` with `0`s. A control message of all `0`s is
     // automatically skipped by `libc::CMSG_NXTHDR`.
-    let mut ctrls = [cmsg::Aligned([0u8; cmsg::LEN]); BATCH_SIZE];
+    let mut ctrls = [cmsg::Aligned([0u8; cmsg::RECV_LEN]); BATCH_SIZE];
     let mut hdrs = unsafe { mem::zeroed::<[msghdr_x; BATCH_SIZE]>() };
     let max_msg_count = bufs.len().min(BATCH_SIZE);
     for i in 0..max_msg_count {
@@ -174,6 +174,11 @@ pub(crate) fn recv_via_recvmsg_x(
         recvmsg_x(io.as_raw_fd(), hdrs.as_mut_ptr(), max_msg_count as _, 0)
     })?;
     for i in 0..(msg_count as usize) {
+        debug_assert_eq!(
+            hdrs[i].msg_flags & libc::MSG_CTRUNC,
+            0,
+            "received control messages exceed the control buffer"
+        );
         meta[i] = decode_recv(&names[i], &hdrs[i], hdrs[i].msg_datalen as usize)?;
     }
     Ok(msg_count as usize)
@@ -183,7 +188,7 @@ pub(crate) fn recv_via_recvmsg_x(
 fn prepare_recv_x(
     buf: &mut IoSliceMut<'_>,
     name: &mut libc::sockaddr_storage,
-    ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
+    ctrl: &mut cmsg::Aligned<[u8; cmsg::RECV_LEN]>,
     hdr: &mut msghdr_x,
 ) {
     hdr.msg_name = name as *mut _ as _;
@@ -191,7 +196,7 @@ fn prepare_recv_x(
     hdr.msg_iov = buf as *mut IoSliceMut<'_> as *mut libc::iovec;
     hdr.msg_iovlen = 1;
     hdr.msg_control = ctrl.0.as_mut_ptr() as _;
-    hdr.msg_controllen = cmsg::LEN as _;
+    hdr.msg_controllen = cmsg::RECV_LEN as _;
     hdr.msg_flags = 0;
     hdr.msg_datalen = buf.len();
 }

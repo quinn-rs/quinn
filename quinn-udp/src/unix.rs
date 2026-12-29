@@ -68,19 +68,20 @@ impl UdpSocketState {
             cmsg_platform_space +=
                 unsafe { libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as _) as usize };
         }
+        let mut send_space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as _) as usize }
+            + cmsg_platform_space;
+        let mut recv_space = send_space;
         if cfg!(any(target_os = "linux", target_os = "android")) {
-            // Account for the `UDP_GRO` segment size and the `SCM_TIMESTAMPNS` receive timestamp
-            cmsg_platform_space += unsafe {
+            // `UDP_SEGMENT` when sending, `UDP_GRO` and `SCM_TIMESTAMPNS` when receiving
+            send_space += unsafe { libc::CMSG_SPACE(size_of::<u16>() as _) as usize };
+            recv_space += unsafe {
                 libc::CMSG_SPACE(size_of::<libc::c_int>() as _)
                     + libc::CMSG_SPACE(size_of::<libc::timespec>() as _)
             } as usize;
         }
 
-        assert!(
-            cmsg::LEN
-                >= unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as _) as usize }
-                    + cmsg_platform_space
-        );
+        assert!(cmsg::SEND_LEN >= send_space);
+        assert!(cmsg::RECV_LEN >= recv_space);
         assert!(
             align_of::<libc::cmsghdr>() <= align_of::<cmsg::Aligned<[u8; 0]>>(),
             "control message buffers will be misaligned"
@@ -492,7 +493,7 @@ impl UdpSocketState {
     /// On macOS, a non-blocking SOCK_DGRAM `sendmsg`/`sendmsg_x` call with ancillary data returns
     /// `EWOULDBLOCK` when the payload length is at or just under `SO_SNDBUF`.
     #[cfg(apple)]
-    const MIN_SAFE_SNDBUF: usize = 65535 + cmsg::LEN;
+    const MIN_SAFE_SNDBUF: usize = 65535 + cmsg::SEND_LEN;
 
     /// Safety net returning `EMSGSIZE` for payload sizes in the bug's region.
     #[cfg(apple)]
@@ -532,7 +533,7 @@ fn send(
     }
     let mut msg_hdr: libc::msghdr = unsafe { mem::zeroed() };
     let mut iovec: libc::iovec = unsafe { mem::zeroed() };
-    let mut cmsgs = cmsg::Aligned([0u8; cmsg::LEN]);
+    let mut cmsgs = cmsg::Aligned([0u8; cmsg::SEND_LEN]);
     let dst_addr = socket2::SockAddr::from(transmit.destination);
     prepare_msg(
         transmit,
@@ -610,7 +611,7 @@ pub(crate) fn send_single(
 ) -> io::Result<()> {
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
     let mut iov: libc::iovec = unsafe { mem::zeroed() };
-    let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
+    let mut ctrl = cmsg::Aligned([0u8; cmsg::SEND_LEN]);
     let addr = socket2::SockAddr::from(transmit.destination);
     prepare_msg(
         transmit,
@@ -646,7 +647,7 @@ fn recv_via_recvmmsg(
     // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
     // address's own length, so the storage must be initialized up front.
     let mut names = [unsafe { mem::zeroed::<libc::sockaddr_storage>() }; BATCH_SIZE];
-    let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
+    let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::RECV_LEN]>::uninit()); BATCH_SIZE];
     let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
     let max_msg_count = bufs.len().min(BATCH_SIZE);
     for i in 0..max_msg_count {
@@ -667,6 +668,11 @@ fn recv_via_recvmmsg(
         ) as isize
     })?;
     for i in 0..(msg_count as usize) {
+        debug_assert_eq!(
+            hdrs[i].msg_hdr.msg_flags & libc::MSG_CTRUNC,
+            0,
+            "received control messages exceed the control buffer"
+        );
         meta[i] = decode_recv(&names[i], &hdrs[i].msg_hdr, hdrs[i].msg_len as usize)?;
     }
     Ok(msg_count as usize)
@@ -692,7 +698,7 @@ pub(crate) fn recv_single(
     // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
     // address's own length, so the storage must be initialized up front.
     let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
-    let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit());
+    let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::RECV_LEN]>::uninit());
     let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
     let n = loop {
         let n = retry_if_interrupted(|| {
@@ -703,6 +709,11 @@ pub(crate) fn recv_single(
             break n;
         }
     };
+    debug_assert_eq!(
+        hdr.msg_flags & libc::MSG_CTRUNC,
+        0,
+        "received control messages exceed the control buffer"
+    );
     meta[0] = decode_recv(&name, &hdr, n as usize)?;
     Ok(1)
 }
@@ -713,7 +724,7 @@ fn prepare_msg(
     dst_addr: &socket2::SockAddr,
     hdr: &mut libc::msghdr,
     iov: &mut libc::iovec,
-    ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
+    ctrl: &mut cmsg::Aligned<[u8; cmsg::SEND_LEN]>,
     #[allow(unused_variables)] // only used on BSD & Solaris
     encode_src_ip: bool,
     sendmsg_einval: bool,
@@ -734,7 +745,7 @@ fn prepare_msg(
     hdr.msg_iovlen = 1;
 
     hdr.msg_control = ctrl.0.as_mut_ptr() as _;
-    hdr.msg_controllen = cmsg::LEN as _;
+    hdr.msg_controllen = cmsg::SEND_LEN as _;
     let mut encoder = unsafe { cmsg::Encoder::new(hdr) };
     let ecn = transmit.ecn.map_or(0, |x| x as libc::c_int);
     // True for IPv4 or IPv4-Mapped IPv6
@@ -806,7 +817,7 @@ fn prepare_msg(
 fn prepare_recv(
     buf: &mut IoSliceMut<'_>,
     name: &mut libc::sockaddr_storage,
-    ctrl: &mut cmsg::Aligned<MaybeUninit<[u8; cmsg::LEN]>>,
+    ctrl: &mut cmsg::Aligned<MaybeUninit<[u8; cmsg::RECV_LEN]>>,
     hdr: &mut libc::msghdr,
 ) {
     hdr.msg_name = name as *mut _ as _;
@@ -814,7 +825,7 @@ fn prepare_recv(
     hdr.msg_iov = buf as *mut IoSliceMut<'_> as *mut libc::iovec;
     hdr.msg_iovlen = 1;
     hdr.msg_control = ctrl.0.as_mut_ptr() as _;
-    hdr.msg_controllen = cmsg::LEN as _;
+    hdr.msg_controllen = cmsg::RECV_LEN as _;
     hdr.msg_flags = 0;
 }
 
