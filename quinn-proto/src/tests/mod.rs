@@ -2609,6 +2609,30 @@ fn raised_stream_receive_window() {
 }
 
 #[test]
+fn huge_stream_receive_window_is_clamped() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = connect_with_stream_receive_window(10);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 10]).unwrap();
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    assert_eq!(read_server_stream(&mut pair, server_ch, s), 10);
+
+    pair.server_recv(server_ch, s)
+        .set_window(VarInt::MAX)
+        .unwrap();
+    pair.drive();
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .max_stream_data,
+        1
+    );
+}
+
+#[test]
 fn lowered_stream_receive_window() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = connect_with_stream_receive_window(100);

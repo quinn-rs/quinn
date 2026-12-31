@@ -122,8 +122,14 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self) -> (u64, ShouldTransmit) {
-        let max_stream_data =
-            (self.assembler.bytes_read() + self.receive_window).max(self.sent_max_stream_data);
+        // Credit above `VarInt::MAX` cannot be encoded in a `MAX_STREAM_DATA` frame, so cap the
+        // advertised limit there.
+        let max_stream_data = self
+            .assembler
+            .bytes_read()
+            .saturating_add(self.receive_window)
+            .max(self.sent_max_stream_data)
+            .min(VarInt::MAX.into_inner());
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
