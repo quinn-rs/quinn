@@ -3291,6 +3291,7 @@ impl Connection {
         let prev_pto = self.pto(SpaceId::Data);
 
         let mut prev = mem::replace(&mut self.path, new_path);
+        self.set_loss_detection_timer(now);
         self.datagrams().drop_oversized();
         self.events.push_back(Event::PathUpdated);
 

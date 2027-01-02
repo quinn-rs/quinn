@@ -2408,6 +2408,115 @@ fn migration() {
     );
 }
 
+#[test]
+fn migration_resets_loss_detection_timer() {
+    let _guard = subscribe();
+    for new_ip in [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 1)] {
+        let new_addr = SocketAddr::new(new_ip.into(), CLIENT_PORTS.lock().unwrap().next().unwrap());
+        let mut pair = Pair::default();
+        let (client_ch, server_ch) = pair.connect();
+        pair.drive();
+
+        let idle_timeout_before = pair.server_conn_mut(server_ch).poll_timeout();
+        pair.server_conn_mut(server_ch).ping();
+        let now = pair.time;
+        let mut buf = Vec::new();
+        let mut sent = 0;
+        while pair
+            .server_conn_mut(server_ch)
+            .poll_transmit(now, 1, &mut buf)
+            .is_some()
+        {
+            sent += 1;
+            buf.clear();
+        }
+        assert!(sent > 0);
+
+        let due = pair
+            .server_conn_mut(server_ch)
+            .poll_timeout()
+            .expect("loss detection timer should be armed");
+        if let Some(prev_timeout) = idle_timeout_before {
+            assert!(
+                due < prev_timeout,
+                "expected loss detection timer to precede existing timers"
+            );
+        }
+
+        // Advance past the old path's loss detection deadline, then migrate the client before the
+        // server handles its timeout.
+        pair.time = due + Duration::from_millis(1);
+        let now = pair.time;
+        pair.client.addr = new_addr;
+        pair.client_conn_mut(client_ch).ping();
+
+        // Deliver the client's migration packet directly to the server without running server
+        // timeouts first.
+        let mut migrated_pkts = 0;
+        buf.clear();
+        while let Some(transmit) = pair
+            .client_conn_mut(client_ch)
+            .poll_transmit(now, 1, &mut buf)
+        {
+            migrated_pkts += 1;
+            let mut resp = Vec::new();
+            match pair.server.endpoint.handle(
+                now,
+                new_addr,
+                None,
+                transmit.ecn,
+                buf[..transmit.size].into(),
+                &mut resp,
+            ) {
+                Some(DatagramEvent::ConnectionEvent(ch, event)) => {
+                    pair.server_conn_mut(ch).handle_event(event);
+                }
+                _ => panic!("unexpected datagram event during migration"),
+            }
+            buf.clear();
+        }
+        assert!(migrated_pkts > 0);
+        assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new_addr);
+
+        // Migration must clear/re-evaluate Timer::LossDetection immediately, before handle_timeout
+        // runs (catching stale timers even without debug assertions).
+        assert!(
+            pair.server_conn_mut(server_ch)
+                .poll_timeout()
+                .is_none_or(|t| t > now),
+            "stale loss detection timer should not remain expired after migration"
+        );
+
+        // Handling timeouts must not panic in `pto_time_and_space()` or schedule a spurious probe.
+        pair.server_conn_mut(server_ch).handle_timeout(now);
+        assert!(
+            pair.server_conn_mut(server_ch)
+                .poll_timeout()
+                .is_none_or(|t| t > now)
+        );
+
+        // Verify path validation and application data exchange succeed on the migrated path.
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let payload = b"post-migration";
+        assert_eq!(
+            pair.client_send(client_ch, s).write(payload),
+            Ok(payload.len())
+        );
+        pair.client_send(client_ch, s).finish().unwrap();
+        pair.drive();
+        assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new_addr);
+        assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s));
+        let mut recv = pair.server_recv(server_ch, s);
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(usize::MAX).unwrap().unwrap().bytes.as_ref(),
+            payload
+        );
+        assert_eq!(chunks.next(usize::MAX).unwrap(), None);
+        let _ = chunks.finalize();
+    }
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(
